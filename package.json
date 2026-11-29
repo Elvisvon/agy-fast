@@ -46,6 +46,7 @@
     "uninstall:plugin": "node scripts/install.mjs uninstall",
     "doctor": "node scripts/install.mjs doctor",
     "benchmark": "node dist/benchmark.mjs",
+    "bench:quality": "npm run build && node scripts/quality-benchmark.mjs",
     "bench:stress": "npm run build && node scripts/stress-benchmark.mjs"
   },
   "keywords": [

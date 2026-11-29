@@ -7,9 +7,9 @@ Built-in `read_file` is locally allowlisted by `agy_tool_safety` (**0** cloud re
 | Task | Preferred Tool |
 | :--- | :--- |
 | `1–2` unknown files `<=800` lines OR any known ranges (even 4–8 scattered) | Built-in `read_file` (parallel, `StartLine`/`EndLine` `<=200` lines/call) |
-| Single unknown file `>800` lines OR `>=3` unknown `>300`-line files (max 40; TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML) | `quick_outline` (`read_slices` only to piggyback 1–2 tiny `<=120`-line slices) |
-| `>=2` `text`/`regex`/`glob`/`fuzzy`/read-only `git` queries (cross-repo via `path`) | `batch_search` (pack ALL same-turn queries in 1 call; `<=8.8 KB`) |
-| `>=2` hunks in one file, `>=2` files, OR any edit + inline `verify` | `apply_edits` (`bestEffort: true` for `>=3` files; omit bounds on unique blocks) |
+| Single unknown file `>800` lines OR `>=3` unknown `>300`-line files (max 40; TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML) | `quick_outline` (`mode: "skeleton"` for signatures-only view; `read_slices` only to piggyback 1–2 tiny `<=120`-line slices) |
+| `>=2` `text`/`regex`/`symbol`/`related`/`glob`/`fuzzy`/read-only `git` queries (cross-repo via `path`) | `batch_search` (pack ALL same-turn queries in 1 call; `enclosing: true` expands symbol block; `<=8.8 KB`) |
+| `>=2` hunks in one file, `>=2` files, OR any edit + inline `verify` (`{changed_files}`/`{changed_tests}`) | `apply_edits` (`bestEffort: true` for `>=3` files; omit bounds on unique blocks) |
 | `>=2` non-interactive shell commands (or 1 command emitting `>10 KB` noisy logs) | `run_checks` (`outputMode: "compact"` default; single short cmds stay on `run_command`) |
 
 ## Rules

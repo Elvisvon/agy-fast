@@ -32,6 +32,7 @@ export interface ReadSlicesInput {
 export interface QuickOutlineInput {
   cwd?: string;
   paths?: string[];
+  mode?: "outline" | "skeleton";
   maxChars?: number;
 }
 
@@ -99,6 +100,7 @@ function scanBracesOnLine(
   closeParen: number;
   endsWithSemi: boolean;
   lastCodeChar: string;
+  lastTopOpenIdx: number;
 } {
   let open = 0;
   let close = 0;
@@ -112,6 +114,7 @@ function scanBracesOnLine(
   let inRegexClass = false;
   let escape = false;
   let lastCodeChar = "";
+  let lastTopOpenIdx = -1;
 
   for (let i = 0; i < line.length; i++) {
     const ch = line[i]!;
@@ -230,6 +233,7 @@ function scanBracesOnLine(
       if (state.templateExprStack.length > 0) {
         state.templateExprStack[state.templateExprStack.length - 1]! += 1;
       } else if (!(ignoreBracesInParensBeforeOpen && !seenOpen && parenDepth > 0)) {
+        if (open === close && parenDepth === 0) lastTopOpenIdx = i;
         open++;
         seenOpen = true;
       }
@@ -269,6 +273,7 @@ function scanBracesOnLine(
     closeParen,
     endsWithSemi: lastCodeChar === ";",
     lastCodeChar,
+    lastTopOpenIdx,
   };
 }
 
@@ -3060,6 +3065,471 @@ export function extractSymbols(filePath: string, content: string): SymbolEntry[]
   return extractSymbolsFromLines(filePath, lines);
 }
 
+type SkeletonLang = "ts" | "py" | "go" | "rust" | "clike";
+
+const SKELETON_EXT_MAP: Record<string, SkeletonLang> = {
+  ".ts": "ts", ".tsx": "ts", ".mts": "ts", ".cts": "ts",
+  ".js": "ts", ".jsx": "ts", ".mjs": "ts", ".cjs": "ts",
+  ".py": "py", ".pyi": "py", ".go": "go", ".rs": "rust",
+  ".java": "clike", ".kt": "clike", ".kts": "clike", ".cs": "clike",
+  ".swift": "clike", ".c": "clike", ".cc": "clike", ".cpp": "clike",
+  ".cxx": "clike", ".h": "clike", ".hpp": "clike", ".hh": "clike", ".hxx": "clike",
+};
+const SKELETON_TYPE_KINDS = new Set(["interface", "type", "enum", "struct", "trait", "record", "protocol"]);
+const SKELETON_CONTAINER_KINDS = new Set(["class", "impl", "namespace", "mod"]);
+
+const skeletonBraceLang = (lang: SkeletonLang): BraceLang =>
+  lang === "ts" ? "js" : lang === "go" ? "go" : lang === "rust" ? "rust" : "c";
+
+const capSkeletonLine = (line: string, maxLen = 140): string =>
+  line.length <= maxLen ? line : `${sliceSafeChars(line, maxLen - 3)}...`;
+
+function extractSkeletonImports(lines: string[], lang: SkeletonLang): string[] {
+  const imports: string[] = [];
+  const state: ScanState = { inBlockComment: false, templateExprStack: [], inBacktick: false };
+  const bLang = lang === "py" ? "c" : skeletonBraceLang(lang);
+  const collapseUntil = (start: number, maxSpan: number, done: (t: string) => boolean): number => {
+    const parts = [lines[start]!.trim()];
+    let j = start + 1;
+    const lim = Math.min(lines.length, start + maxSpan);
+    while (j < lim) {
+      const t = lines[j]!.trim();
+      if (t && !(lang === "py" && t.startsWith("#"))) parts.push(t);
+      if (done(t)) break;
+      j++;
+    }
+    imports.push(capSkeletonLine(parts.join(" ").replace(/\s+/g, " ")));
+    return Math.min(j, lines.length - 1);
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (lang !== "py") {
+      const skip = state.inBlockComment || state.inBacktick;
+      scanBracesOnLine(line, state, bLang);
+      if (skip) continue;
+    }
+    const t = line.trim();
+    if (!t) continue;
+    const indented = line.startsWith(" ") || line.startsWith("\t");
+
+    if (lang === "ts" && !indented) {
+      if (/^import\b(?!\s*\()/.test(t)) {
+        if (t.includes("{") && !t.includes("}") && !/;\s*$/.test(t)) {
+          i = collapseUntil(i, 30, (s) => /\bfrom\s+['"`]/.test(s) || s.endsWith(";"));
+        } else imports.push(capSkeletonLine(t));
+      } else if (/^(?:const|let|var)\s+[^=]+=\s*require\s*\(/.test(t)) {
+        imports.push(capSkeletonLine(t));
+      }
+    } else if (lang === "py" && !indented && /^(?:import\s+\S|from\s+\S+\s+import\b)/.test(t)) {
+      if (t.includes("(") && !t.includes(")")) {
+        i = collapseUntil(i, 20, (s) => s.includes(")"));
+      } else imports.push(capSkeletonLine(t));
+    } else if (lang === "go") {
+      if (/^import\s*\(/.test(t)) {
+        let j = i + 1;
+        while (j < lines.length && !lines[j]!.trim().startsWith(")")) {
+          const spec = lines[j]!.trim().replace(/\/\/.*$/, "").trim();
+          if (spec.includes('"')) imports.push(capSkeletonLine(`import ${spec}`));
+          j++;
+        }
+        i = Math.min(j, lines.length - 1);
+      } else if (/^import\s+(?:[A-Za-z_.]\w*\s+)?"/.test(t)) {
+        imports.push(capSkeletonLine(t));
+      }
+    } else if (lang === "rust" && !indented && /^(?:pub(?:\([^)]*\))?\s+)?(?:use|extern\s+crate)\s+/.test(t)) {
+      if (!t.endsWith(";")) i = collapseUntil(i, 20, (s) => s.endsWith(";"));
+      else imports.push(capSkeletonLine(t));
+    } else if (lang === "clike" && /^(?:import\s+|using\s+(?!\()|#include\s+[<"])/.test(t)) {
+      imports.push(capSkeletonLine(t));
+    }
+  }
+  if (imports.length <= 6) return imports;
+  const cmt = lang === "py" ? "#" : "//";
+  return [...imports.slice(0, 6), `${cmt} ... (+${imports.length - 6} more imports)`];
+}
+
+function extractPrecedingDoc(
+  lines: string[],
+  startIdx: number,
+  minIdx: number,
+  lang: SkeletonLang,
+): string[] {
+  const prevIdx = startIdx - 1;
+  if (prevIdx < minIdx || prevIdx < 0) return [];
+  const prevTrim = lines[prevIdx]!.trim();
+  if (!prevTrim) return [];
+
+  const linePrefix = lang === "py" ? "#" : "//";
+  if (prevTrim.startsWith(linePrefix)) {
+    const block: string[] = [];
+    for (let k = prevIdx; k >= minIdx && prevIdx - k < 12; k--) {
+      const t = lines[k]!.trim();
+      if (!t.startsWith(linePrefix)) break;
+      const body = t.replace(lang === "py" ? /^#+\s*/ : /^\/+\s*/, "").replace(/^[-=*_]+$/, "");
+      if (body.length > 0) block.unshift(lines[k]!);
+    }
+    return block.slice(0, 2);
+  }
+  if (lang !== "py" && prevTrim.endsWith("*/")) {
+    let openIdx = prevIdx;
+    while (openIdx >= minIdx && prevIdx - openIdx < 20 && !lines[openIdx]!.includes("/*")) openIdx--;
+    if (openIdx < minIdx || !lines[openIdx]!.includes("/*")) return [];
+    if (prevIdx - openIdx + 1 <= 2) return lines.slice(openIdx, prevIdx + 1);
+    const ind = /^[ \t]*/.exec(lines[startIdx]!)?.[0] ?? "";
+    const summary: string[] = [];
+    for (let k = openIdx; k <= prevIdx && summary.length < 2; k++) {
+      const c = lines[k]!.trim().replace(/^\/\*+\s?/, "").replace(/\*+\/$/, "").replace(/^\*\s?/, "").trim();
+      if (c && !c.startsWith("@") && !/^[-=*_]+$/.test(c)) summary.push(c);
+    }
+    if (summary.length === 1) return [`${ind}/** ${summary[0]} */`];
+    if (summary.length === 2) return [`${ind}/** ${summary[0]}`, `${ind} * ${summary[1]} */`];
+  }
+  return [];
+}
+
+function collapseBraceCallable(
+  lines: string[],
+  startLine: number,
+  endLine: number,
+  lang: SkeletonLang,
+  isContainer = false,
+): { outLines: string[]; headerEndLine: number } {
+  const startIdx = startLine - 1;
+  const endIdx = Math.min(lines.length - 1, endLine - 1);
+  const bLang = skeletonBraceLang(lang);
+  const state: ScanState = { inBlockComment: false, templateExprStack: [], inBacktick: false, parenDepth: 0 };
+  const sigLines: string[] = [];
+  const maxIdx = Math.min(endIdx, startIdx + 5);
+
+  for (let i = startIdx; i <= maxIdx; i++) {
+    const line = lines[i]!;
+    const scan = scanBracesOnLine(line, state, bLang, true, false);
+    if (scan.open > scan.close && scan.lastTopOpenIdx >= 0) {
+      const before = line.slice(0, scan.lastTopOpenIdx).trimEnd();
+      const suffix = isContainer ? "{" : `{ ... } // L${startLine}-L${endLine}`;
+      if (before.trim()) sigLines.push(`${before} ${suffix}`);
+      else if (sigLines.length > 0) sigLines[sigLines.length - 1] = `${sigLines[sigLines.length - 1]!.trimEnd()} ${suffix}`;
+      else sigLines.push(isContainer ? line.trimEnd() : `${/^[ \t]*/.exec(line)?.[0] ?? ""}${suffix}`);
+      return { outLines: sigLines, headerEndLine: i + 1 };
+    }
+    sigLines.push(line);
+    if (i === endIdx || (scan.endsWithSemi && (state.parenDepth ?? 0) === 0 && scan.open === scan.close)) {
+      return { outLines: sigLines, headerEndLine: i + 1 };
+    }
+  }
+  if (sigLines.length > 0) {
+    const last = sigLines[sigLines.length - 1]!.trimEnd();
+    if (isContainer) {
+      if (!last.endsWith("{")) sigLines[sigLines.length - 1] = `${last} ... {`;
+    } else if (endLine > startLine) {
+      sigLines[sigLines.length - 1] = `${last}${maxIdx < endIdx ? ` ... { ... } // L${startLine}-L${endLine}` : ` // L${startLine}-L${endLine}`}`;
+    }
+  }
+  return { outLines: sigLines, headerEndLine: maxIdx + 1 };
+}
+
+function collapsePythonCallable(
+  lines: string[],
+  startLine: number,
+  endLine: number,
+  isClass = false,
+): { outLines: string[]; headerEndLine: number } {
+  const startIdx = startLine - 1;
+  const endIdx = Math.min(lines.length - 1, endLine - 1);
+  let defIdx = startIdx;
+  for (let k = startIdx; k <= Math.min(endIdx, startIdx + 12); k++) {
+    if (/^[ \t]*(?:async\s+def|def|class)\b/.test(lines[k]!)) { defIdx = k; break; }
+  }
+  const outLines: string[] = [];
+  for (let k = startIdx; k < defIdx && outLines.length < 2; k++) {
+    if (lines[k]!.trim().startsWith("@")) outLines.push(lines[k]!);
+  }
+  let bracketDepth = 0;
+  let quote: string | null = null;
+  const maxIdx = Math.min(endIdx, defIdx + 5);
+  for (let i = defIdx; i <= maxIdx; i++) {
+    const line = lines[i]!;
+    let colonPos = -1;
+    for (let j = 0; j < line.length; ) {
+      if (quote) {
+        if (line[j] === "\\") { j += 2; continue; }
+        if (line.startsWith(quote, j)) { j += quote.length; quote = null; continue; }
+        j++;
+      } else {
+        const ch = line[j]!;
+        if (ch === "#") break;
+        if (line.startsWith('"""', j) || line.startsWith("'''", j)) { quote = line.slice(j, j + 3); j += 3; continue; }
+        if (ch === '"' || ch === "'") { quote = ch; j++; continue; }
+        if ("([{".includes(ch)) bracketDepth++;
+        else if (")]}".includes(ch)) bracketDepth = Math.max(0, bracketDepth - 1);
+        else if (ch === ":" && bracketDepth === 0) { colonPos = j; break; }
+        j++;
+      }
+    }
+    if (quote && quote.length === 1) quote = null;
+    if (colonPos >= 0) {
+      const prefix = line.slice(0, colonPos + 1).trimEnd();
+      outLines.push(
+        isClass ? prefix : endLine === startLine && line.length <= 120 ? line : `${prefix} ... # L${startLine}-L${endLine}`,
+      );
+      return { outLines, headerEndLine: i + 1 };
+    }
+    outLines.push(line);
+  }
+  if (outLines.length > 0) {
+    outLines[outLines.length - 1] = `${outLines[outLines.length - 1]!.trimEnd()}${isClass ? " ...:" : ` ... # L${startLine}-L${endLine}`}`;
+  }
+  return { outLines, headerEndLine: maxIdx + 1 };
+}
+
+function renderTypeBlock(lines: string[], sym: SymbolEntry, lang: SkeletonLang): string[] {
+  const s = sym.startLine - 1;
+  const e = Math.min(lines.length - 1, sym.endLine - 1);
+  if (e - s + 1 <= 15) return lines.slice(s, e + 1);
+  const cmt = lang === "py" ? "#" : "//";
+  const lastTrim = lines[e]!.trim();
+  if (lastTrim === "}" || lastTrim === "};") {
+    return [...lines.slice(s, s + 13), `  ${cmt} ... (L${sym.startLine + 13}-L${sym.endLine - 1})`, lines[e]!];
+  }
+  return [...lines.slice(s, s + 14), `  ${cmt} ... (L${sym.startLine + 14}-L${sym.endLine})`];
+}
+
+function scanClassMemberFields(
+  lines: string[],
+  headerEndLine: number,
+  classEndLine: number,
+  children: SymbolEntry[],
+  lang: SkeletonLang,
+  classIndent: number,
+): Array<{ line: number; text: string }> {
+  const fields: Array<{ line: number; text: string }> = [];
+  const inChild = (ln: number) => children.some((c) => ln >= c.startLine && ln <= c.endLine);
+  if (lang === "py") {
+    let memberInd = -1;
+    for (let ln = headerEndLine + 1; ln <= classEndLine && fields.length < 12; ln++) {
+      if (inChild(ln)) continue;
+      const raw = lines[ln - 1]!;
+      const t = raw.trim();
+      if (!t || t.startsWith("#") || t.startsWith('"""') || t.startsWith("'''")) continue;
+      const ind = (/^[ \t]*/.exec(raw)?.[0] ?? "").replace(/\t/g, "    ").length;
+      if (ind <= classIndent) continue;
+      if (memberInd === -1) memberInd = ind;
+      if (ind === memberInd && /^[A-Za-z_]\w*\s*(?::[^=]+)?(?:=.*)?$/.test(t) && !/^(?:pass|return|raise|if|for|while|with|try|except|else|elif|assert)\b/.test(t)) {
+        fields.push({ line: ln, text: capSkeletonLine(raw) });
+      }
+    }
+    return fields;
+  }
+  const state: ScanState = { inBlockComment: false, templateExprStack: [], inBacktick: false };
+  const bLang = skeletonBraceLang(lang);
+  let depth = 0;
+  for (let ln = headerEndLine + 1; ln < classEndLine && fields.length < 12; ln++) {
+    const raw = lines[ln - 1]!;
+    if (inChild(ln)) { depth = 0; state.inBlockComment = false; state.inBacktick = false; continue; }
+    const skip = state.inBlockComment || state.inBacktick || depth > 0;
+    const scan = scanBracesOnLine(raw, state, bLang);
+    depth = Math.max(0, depth + scan.open - scan.close);
+    if (skip || scan.open > scan.close) continue;
+    const t = raw.trim();
+    if (!t || t.startsWith("//") || t.startsWith("/*") || t.startsWith("*") || t.includes("(")) continue;
+    if (/^(?:if|for|while|switch|case|default|return|throw|try|catch|finally|else|break|continue|super|this\.|\{|\})/.test(t)) continue;
+    if (/^(?:(?:public|private|protected|internal|static|readonly|final|volatile|const|override|declare|abstract|lateinit|val|var)\s+)*[A-Za-z_#$][\w:<>,[\]?*& ]*(?::[^=]+)?(?:\s*=\s*.+)?;?$/.test(t)) {
+      fields.push({ line: ln, text: capSkeletonLine(raw) });
+    }
+  }
+  return fields;
+}
+
+function scanTopLevelExportedConsts(lines: string[], existing: SymbolEntry[]): SymbolEntry[] {
+  const extras: SymbolEntry[] = [];
+  const state: ScanState = { inBlockComment: false, templateExprStack: [], inBacktick: false };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const skip = state.inBlockComment || state.inBacktick;
+    scanBracesOnLine(line, state, "js");
+    if (skip || line.startsWith(" ") || line.startsWith("\t")) continue;
+    const m = /^export\s+const\s+([A-Za-z_$][\w$]*)\b/.exec(line);
+    if (!m?.[1] || /^export\s+const\s+enum\b/.test(line)) continue;
+    const startLine = i + 1;
+    if (existing.some((s) => startLine >= s.startLine && startLine <= s.endLine)) continue;
+    const first = scanBracesOnLine(line, { inBlockComment: false, templateExprStack: [], inBacktick: false, parenDepth: 0 }, "js");
+    let endLine = startLine;
+    if (first.open > first.close) endLine = findBraceBlockEnd(lines, i, "js");
+    else if (line.includes("[") && !first.endsWithSemi) {
+      let bd = 0;
+      for (let j = i; j < Math.min(lines.length, i + 400); j++) {
+        for (const ch of lines[j]!) { if (ch === "[") bd++; else if (ch === "]") bd = Math.max(0, bd - 1); }
+        endLine = j + 1;
+        if (bd === 0) break;
+      }
+    } else if (first.openParen > first.closeParen) endLine = findParenCallEnd(lines, i);
+    extras.push({ kind: "const", name: m[1], startLine, endLine, depth: 0 });
+  }
+  return extras;
+}
+
+function formatStandardOutlineSection(
+  relPath: string,
+  lines: string[],
+  symbols: SymbolEntry[],
+):
+  | { kind: "outline"; header: string; symbols: SymbolEntry[]; fullText: string }
+  | { kind: "static"; fullText: string } {
+  const header = `## Outline: ${relPath} (${lines.length} lines)`;
+  const lowNote =
+    lines.length >= 200 && (symbols.length === 0 || lines.length / symbols.length >= 150)
+      ? `\n... [low outline density: ${symbols.length} symbol${symbols.length === 1 ? "" : "s"} in ${lines.length} lines — heuristic index may miss dynamic/macro syntax; verify with read_file or batch_search]`
+      : "";
+  if (symbols.length === 0) {
+    return { kind: "static", fullText: `${header}\n(no top-level symbols detected)${lowNote}` };
+  }
+  return { kind: "outline", header, symbols, fullText: `${header}\n${symbols.map(formatSymbolLine).join("\n")}${lowNote}` };
+}
+
+function buildSkeletonSection(
+  relPath: string,
+  extPath: string,
+  lines: string[],
+):
+  | { kind: "skeleton"; header: string; blocks: string[]; fullText: string }
+  | { kind: "outline"; header: string; symbols: SymbolEntry[]; fullText: string }
+  | { kind: "static"; fullText: string } {
+  const symbols = extractSymbolsFromLines(extPath, lines);
+  const lang = SKELETON_EXT_MAP[path.extname(extPath).toLowerCase()] ?? null;
+  if (!lang) return formatStandardOutlineSection(relPath, lines, symbols);
+
+  const extraConsts = lang === "ts" ? scanTopLevelExportedConsts(lines, symbols) : [];
+  if (symbols.length === 0 && extraConsts.length === 0) {
+    return formatStandardOutlineSection(relPath, lines, symbols);
+  }
+  const all = [...symbols, ...extraConsts].sort(
+    (a, b) => a.startLine - b.startLine || a.depth - b.depth || b.endLine - a.endLine,
+  );
+  const tops: SymbolEntry[] = [];
+  let covered = 0;
+  for (const sym of all) {
+    if (sym.startLine <= covered) continue;
+    tops.push(sym);
+    covered = Math.max(covered, sym.endLine);
+  }
+
+  const header = `## Skeleton: ${relPath} (${lines.length} lines)`;
+  const blocks: string[] = [];
+  const imports = extractSkeletonImports(lines, lang);
+  if (imports.length > 0) blocks.push(imports.join("\n"));
+
+  let prevEnd = 0;
+  for (const sym of tops) {
+    const chunk = [...extractPrecedingDoc(lines, sym.startLine - 1, prevEnd, lang)];
+    if (SKELETON_TYPE_KINDS.has(sym.kind)) {
+      chunk.push(...renderTypeBlock(lines, sym, lang));
+    } else if (SKELETON_CONTAINER_KINDS.has(sym.kind)) {
+      const children: SymbolEntry[] = [];
+      let cEnd = sym.startLine;
+      for (const c of all) {
+        if (c !== sym && c.startLine > sym.startLine && c.endLine <= sym.endLine && c.startLine > cEnd) {
+          children.push(c);
+          cEnd = Math.max(cEnd, c.endLine);
+        }
+      }
+      const hdr = lang === "py"
+        ? collapsePythonCallable(lines, sym.startLine, sym.endLine, true)
+        : collapseBraceCallable(lines, sym.startLine, sym.endLine, lang, true);
+      chunk.push(...hdr.outLines);
+      const ind = /^[ \t]*/.exec(lines[sym.startLine - 1]!)?.[0] ?? "";
+      const fields = scanClassMemberFields(lines, hdr.headerEndLine, sym.endLine, children, lang, ind.replace(/\t/g, "    ").length);
+      const members = [
+        ...fields.map((f) => ({ line: f.line, text: f.text, sym: null as SymbolEntry | null })),
+        ...children.map((c) => ({ line: c.startLine, text: "", sym: c })),
+      ].sort((a, b) => a.line - b.line);
+
+      if (members.length === 0 && sym.endLine > hdr.headerEndLine) {
+        if (lang === "py") chunk.push(`${ind}    ... # L${sym.startLine}-L${sym.endLine}`);
+        else chunk.push(`${ind}  // ... (L${sym.startLine}-L${sym.endLine})`, `${ind}}`);
+      } else {
+        let mPrev = hdr.headerEndLine;
+        for (const item of members) {
+          if (!item.sym) {
+            chunk.push(item.text);
+            mPrev = Math.max(mPrev, item.line);
+          } else {
+            const c = item.sym;
+            chunk.push(...extractPrecedingDoc(lines, c.startLine - 1, mPrev, lang));
+            if (SKELETON_TYPE_KINDS.has(c.kind)) chunk.push(...renderTypeBlock(lines, c, lang));
+            else if (lang === "py") chunk.push(...collapsePythonCallable(lines, c.startLine, c.endLine).outLines);
+            else chunk.push(...collapseBraceCallable(lines, c.startLine, c.endLine, lang).outLines);
+            mPrev = Math.max(mPrev, c.endLine);
+          }
+        }
+        if (lang !== "py" && sym.endLine > hdr.headerEndLine) chunk.push(`${ind}}`);
+      }
+    } else if (sym.kind === "const") {
+      const first = lines[sym.startLine - 1]!;
+      if (sym.endLine <= sym.startLine) chunk.push(capSkeletonLine(first, 160));
+      else {
+        const bi = first.indexOf("{"), si = first.indexOf("[");
+        if (bi >= 0 && (si < 0 || bi < si)) chunk.push(`${first.slice(0, bi).trimEnd()} { ... } // L${sym.startLine}-L${sym.endLine}`);
+        else if (si >= 0) chunk.push(`${first.slice(0, si).trimEnd()} [ ... ] // L${sym.startLine}-L${sym.endLine}`);
+        else chunk.push(`${capSkeletonLine(first.trimEnd(), 120)} ... // L${sym.startLine}-L${sym.endLine}`);
+      }
+    } else if (lang === "py") {
+      chunk.push(...collapsePythonCallable(lines, sym.startLine, sym.endLine).outLines);
+    } else {
+      chunk.push(...collapseBraceCallable(lines, sym.startLine, sym.endLine, lang).outLines);
+    }
+    blocks.push(chunk.join("\n"));
+    prevEnd = Math.max(prevEnd, sym.endLine);
+  }
+
+  if (lines.length >= 200 && (tops.length === 0 || lines.length / tops.length >= 150)) {
+    blocks.push(
+      `... [low outline density: ${tops.length} symbol${tops.length === 1 ? "" : "s"} in ${lines.length} lines — heuristic index may miss dynamic/macro syntax; verify with read_file or batch_search]`,
+    );
+  }
+  return { kind: "skeleton", header, blocks, fullText: `${header}\n${blocks.join("\n\n")}` };
+}
+
+function packSkeletonToBudget(
+  header: string,
+  blocks: string[],
+  charBudget: number,
+  byteBudget: number,
+): string {
+  const picked: string[] = [];
+  let usedChars = header.length;
+  let usedBytes = Buffer.byteLength(header, "utf8");
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i]!;
+    const sep = picked.length === 0 ? 1 : 2;
+    const rem = blocks.length - (i + 1);
+    const foot = rem > 0 ? `\n... (+${rem} more skeleton items omitted; use read_file)` : "";
+    const nChars = usedChars + sep + block.length;
+    const nBytes = usedBytes + sep + Buffer.byteLength(block, "utf8");
+    if (nChars + foot.length <= charBudget && nBytes + Buffer.byteLength(foot, "utf8") <= byteBudget) {
+      picked.push(block);
+      usedChars = nChars;
+      usedBytes = nBytes;
+    } else break;
+  }
+  const omitted = blocks.length - picked.length;
+  if (picked.length > 0) {
+    const foot = omitted > 0 ? `\n... (+${omitted} more skeleton items omitted; use read_file)` : "";
+    return `${header}\n${picked.join("\n\n")}${foot}`;
+  }
+  const shortFoot = omitted > 0 ? `\n... (+${omitted} items omitted)` : "";
+  return header.length + shortFoot.length <= charBudget &&
+    Buffer.byteLength(header + shortFoot, "utf8") <= byteBudget
+    ? `${header}${shortFoot}`
+    : header;
+}
+
+export function extractSkeleton(filePath: string, content: string): string {
+  const normalized = content.startsWith("\uFEFF") ? content.slice(1) : content;
+  const lines = normalized.replace(/\r\n/g, "\n").split("\n");
+  return buildSkeletonSection(toPosixPath(filePath), filePath, lines).fullText;
+}
+
 const MAX_OUTLINES = 40;
 const MAX_SLICE_FILES = 30;
 const SLICE_TRUNCATION_TIP =
@@ -3309,6 +3779,7 @@ function packOutlineToBudget(
 
 export async function runReadSlices(
   input: ReadSlicesInput,
+  outlineMode: "outline" | "skeleton" = "outline",
 ): Promise<{ text: string; isError: boolean }> {
   const corruptedItems: CorruptedItem[] = [];
   let outlines: string[] = [];
@@ -3567,6 +4038,7 @@ export async function runReadSlices(
 
   type RenderedSection =
     | { kind: "outline"; header: string; symbols: SymbolEntry[]; fullText: string }
+    | { kind: "skeleton"; header: string; blocks: string[]; fullText: string }
     | { kind: "static"; fullText: string };
 
   const sectionEntries: RenderedSection[] = [];
@@ -3580,31 +4052,16 @@ export async function runReadSlices(
           toPosixPath(path.relative(baseCwd, absPath)) || path.basename(absPath);
         try {
           const { lines } = await loadLines(absPath);
-          const symbols = extractSymbolsFromLines(absPath, lines);
-          const header = `## Outline: ${relPath} (${lines.length} lines)`;
-          const isLowDensity =
-            lines.length >= 200 &&
-            (symbols.length === 0 || lines.length / symbols.length >= 150);
-          const lowDensityNote = isLowDensity
-            ? `\n... [low outline density: ${symbols.length} symbol${symbols.length === 1 ? "" : "s"} in ${lines.length} lines — heuristic index may miss dynamic/macro syntax; verify with read_file or batch_search]`
-            : "";
-          if (symbols.length === 0) {
-            return {
-              kind: "static",
-              fullText: `${header}\n(no top-level symbols detected)${lowDensityNote}`,
-            };
+          if (outlineMode === "skeleton") {
+            return buildSkeletonSection(relPath, absPath, lines);
           }
-          const formatted = symbols.map(formatSymbolLine);
-          return {
-            kind: "outline",
-            header,
-            symbols,
-            fullText: `${header}\n${formatted.join("\n")}${lowDensityNote}`,
-          };
+          const symbols = extractSymbolsFromLines(absPath, lines);
+          return formatStandardOutlineSection(relPath, lines, symbols);
         } catch (err) {
+          const heading = outlineMode === "skeleton" ? "Skeleton" : "Outline";
           return {
             kind: "static",
-            fullText: `## Outline: ${relPath}\nERROR: ${err instanceof Error ? err.message : String(err)}`,
+            fullText: `## ${heading}: ${relPath}\nERROR: ${err instanceof Error ? err.message : String(err)}`,
           };
         }
       }),
@@ -3737,6 +4194,17 @@ export async function runReadSlices(
         byteBudgets[idx]!,
       );
     }
+    if (
+      entry.kind === "skeleton" &&
+      (charSizes[idx]! > charBudgets[idx]! || byteSizes[idx]! > byteBudgets[idx]!)
+    ) {
+      return packSkeletonToBudget(
+        entry.header,
+        entry.blocks,
+        charBudgets[idx]!,
+        byteBudgets[idx]!,
+      );
+    }
     return entry.fullText;
   });
 
@@ -3847,9 +4315,27 @@ export async function runQuickOutline(
     };
   }
 
-  return runReadSlices({
-    cwd: input?.cwd,
-    outlines: paths,
-    maxChars: input?.maxChars,
-  });
+  const rawMode = rawInput?.mode;
+  let mode: "outline" | "skeleton" = "outline";
+  if (rawMode !== undefined) {
+    if (rawMode !== "outline" && rawMode !== "skeleton") {
+      return {
+        text: withValidationExample(
+          `Error: 'mode' must be "outline" or "skeleton" (got ${JSON.stringify(rawMode)}).`,
+          TOOL_VALIDATION_EXAMPLES.quick_outline,
+        ),
+        isError: true,
+      };
+    }
+    mode = rawMode;
+  }
+
+  return runReadSlices(
+    {
+      cwd: input?.cwd,
+      outlines: paths,
+      maxChars: input?.maxChars,
+    },
+    mode,
+  );
 }

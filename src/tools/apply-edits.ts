@@ -1,5 +1,7 @@
 import { isUtf8 } from "node:buffer";
-import { promises as fs } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, promises as fs, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import vm from "node:vm";
 import {
@@ -11,8 +13,10 @@ import {
   type CorruptedItem,
 } from "../utils/arg-validation.js";
 import { saveEditCheckpoint } from "../utils/checkpoints.js";
+import { hydrateErrorContext } from "../utils/error-hydrate.js";
 import { MCP_CALL_BUDGET_SEC, runShellCommandAsync } from "../utils/exec-utils.js";
 import {
+  DEFAULT_IGNORE_DIRS,
   detectUtf16Bom,
   hasUtf8Bom,
   isLikelyBinary,
@@ -92,8 +96,40 @@ interface PlannedWrite {
 }
 
 const ESM_SYNTAX_HINT_RE = /^\s*(?:import\s+(?:[\w*{'"`]|type\s)|export\s+(?:default|const|let|var|function|async|class|type|interface|\{|\*))/m;
+const TS_SYNTAX_EXT_RE = /^\.(?:[cm]?ts|tsx)$/;
+const MAX_TS_SYNTAX_CHECK_CHARS = 2 * 1024 * 1024;
 
-function checkWrittenSyntax(relPath: string, content: string): string | null {
+interface MinimalTsSourceFile {
+  parseDiagnostics?: Array<{ start?: number; messageText?: unknown }>;
+  getLineAndCharacterOfPosition?: (pos: number) => { line: number; character: number };
+}
+interface MinimalTsModule {
+  ScriptTarget?: { Latest?: number };
+  createSourceFile?: (file: string, text: string, target: number, setParents?: boolean) => MinimalTsSourceFile;
+  flattenDiagnosticMessageText?: (diag: unknown, newLine: string) => string;
+}
+
+const tsModuleCache = new Map<string, MinimalTsModule | null>();
+
+function loadWorkspaceTypeScript(cwd: string): MinimalTsModule | null {
+  const tsPath = path.join(cwd, "node_modules", "typescript", "lib", "typescript.js");
+  if (!existsSync(tsPath)) return null;
+  let resolved = tsPath;
+  try { resolved = realpathSync(tsPath); } catch {}
+  const cached = tsModuleCache.get(resolved);
+  if (cached !== undefined) return cached;
+  try {
+    const loaded = createRequire(resolved)(resolved) as MinimalTsModule | null;
+    const valid = loaded && typeof loaded.createSourceFile === "function" ? loaded : null;
+    tsModuleCache.set(resolved, valid);
+    return valid;
+  } catch {
+    tsModuleCache.set(resolved, null);
+    return null;
+  }
+}
+
+function checkWrittenSyntax(relPath: string, content: string, cwd?: string): string | null {
   const ext = path.extname(relPath).toLowerCase();
   if (ext === ".json") {
     try {
@@ -107,18 +143,375 @@ function checkWrittenSyntax(relPath: string, content: string): string | null {
   if (ext === ".cjs" || (ext === ".js" && !ESM_SYNTAX_HINT_RE.test(content))) {
     try {
       const stripped = content.replace(/^\uFEFF/, "").replace(/^#![^\n]*\n/, "\n");
-      // Compile-only syntax validation via node:vm (never executes code)
       new vm.Script(stripped, { filename: relPath });
       return null;
     } catch (err) {
       if (err instanceof SyntaxError) {
-        const msg = err.message.split(/\r?\n/)[0]?.slice(0, 120);
-        return msg || "SyntaxError";
+        return err.message.split(/\r?\n/)[0]?.slice(0, 120) || "SyntaxError";
       }
       return null;
     }
   }
+  if (cwd && TS_SYNTAX_EXT_RE.test(ext) && content.length <= MAX_TS_SYNTAX_CHECK_CHARS) {
+    const ts = loadWorkspaceTypeScript(cwd);
+    if (!ts?.createSourceFile) return null;
+    try {
+      const sf = ts.createSourceFile(relPath, content, ts.ScriptTarget?.Latest ?? 99, false);
+      const first = sf?.parseDiagnostics?.[0];
+      if (first) {
+        const pos = typeof first.start === "number" && first.start >= 0 ? first.start : 0;
+        const line = typeof sf.getLineAndCharacterOfPosition === "function"
+          ? sf.getLineAndCharacterOfPosition(pos).line + 1 : 1;
+        const raw = typeof ts.flattenDiagnosticMessageText === "function"
+          ? ts.flattenDiagnosticMessageText(first.messageText, " ")
+          : typeof first.messageText === "string" ? first.messageText : "Syntax error";
+        return `L${line}: ${raw.split(/\r?\n/)[0]?.trim().slice(0, 120) || "Syntax error"}`;
+      }
+    } catch {}
+  }
   return null;
+}
+
+const EXPORT_DECL_RE_TS_JS =
+  /^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\*?|class|interface|type|enum|const|let|var)\s+([A-Za-z_$][\w$]*)/;
+const EXPORT_DECL_RE_PY = /^(?:async\s+)?(?:def|class)\s+([A-Za-z][A-Za-z0-9_]*)/;
+const EXPORT_DECL_RE_GO = /^(?:func\s+(?:\([^)]+\)\s+)?|type\s+)([A-Z][A-Za-z0-9_]*)/;
+const EXPORT_DECL_RE_RS =
+  /^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type)\s+([A-Za-z_][A-Za-z0-9_]*)/;
+
+const RADAR_TIMEOUT_MS = 80;
+const RADAR_RG_BASE_ARGS = [
+  "-l", "--fixed-strings", "--no-messages", "--color", "never", "--max-filesize", "512K",
+  "-g", "!.git", "-g", "!node_modules", "-g", "!dist", "-g", "!build", "-g", "!.tmp",
+];
+let radarRgMissingPath: string | null = null;
+
+function getExportDeclRegex(relPath: string): RegExp | null {
+  const ext = path.extname(relPath).toLowerCase();
+  if (/^\.(?:[cm]?[tj]s|[tj]sx)$/.test(ext)) return EXPORT_DECL_RE_TS_JS;
+  if (ext === ".py" || ext === ".pyi") return EXPORT_DECL_RE_PY;
+  if (ext === ".go") return EXPORT_DECL_RE_GO;
+  if (ext === ".rs") return EXPORT_DECL_RE_RS;
+  return null;
+}
+
+function collectChangedExportedSymbols(plans: PlannedWrite[]): string[] {
+  const symbols: string[] = [];
+  const seen = new Set<string>();
+  for (const plan of plans) {
+    if (symbols.length >= 3) break;
+    if (!plan.existed || plan.created || plan.isNoOp || !plan.originalBuffer) continue;
+    const declRe = getExportDeclRegex(plan.relPath);
+    if (!declRe) continue;
+
+    const oldBuf = hasUtf8Bom(plan.originalBuffer) ? plan.originalBuffer.subarray(3) : plan.originalBuffer;
+    const oldNorm = oldBuf.toString("utf8").replace(/\r\n/g, "\n");
+    const newNorm = (plan.newContent.startsWith("\uFEFF") ? plan.newContent.slice(1) : plan.newContent)
+      .replace(/\r\n/g, "\n");
+    if (oldNorm === newNorm) continue;
+
+    const oldLines = oldNorm.split("\n");
+    const newLines = newNorm.split("\n");
+    const minLen = Math.min(oldLines.length, newLines.length);
+    let prefix = 0;
+    while (prefix < minLen && oldLines[prefix] === newLines[prefix]) prefix++;
+    let suffix = 0;
+    while (suffix < minLen - prefix && oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]) suffix++;
+
+    const oldEnd = oldLines.length - suffix;
+    const newEnd = newLines.length - suffix;
+    let newCounts: Map<string, number> | null = null;
+    for (let i = prefix; i < oldEnd; i++) {
+      const oldLine = oldLines[i]!;
+      const m = declRe.exec(oldLine);
+      if (!m) continue;
+      if (!newCounts) {
+        newCounts = new Map();
+        for (let j = prefix; j < newEnd; j++) {
+          const nl = newLines[j]!;
+          newCounts.set(nl, (newCounts.get(nl) ?? 0) + 1);
+        }
+      }
+      const rem = newCounts.get(oldLine) ?? 0;
+      if (rem > 0) {
+        newCounts.set(oldLine, rem - 1);
+        continue;
+      }
+      const sym = m[1]!;
+      if (!seen.has(sym)) {
+        seen.add(sym);
+        symbols.push(sym);
+        if (symbols.length >= 3) break;
+      }
+    }
+  }
+  return symbols;
+}
+
+const normRelMatch = (s: string): string => toPosixPath(s.trim()).replace(/^\.\//, "");
+const fsKey = (p: string): string => (process.platform === "win32" ? p.toLowerCase() : p);
+
+function scanSymbolsWithRg(
+  cwd: string,
+  symbols: string[],
+  timeoutMs: number,
+): Promise<{ status: "ok"; files: string[] } | { status: "timeout" | "unavailable" }> {
+  return new Promise((resolve) => {
+    const args = [...RADAR_RG_BASE_ARGS];
+    if (symbols.every((s) => /^\w+$/.test(s))) args.push("-w");
+    for (const sym of symbols) args.push("-e", sym);
+    args.push("--", ".");
+
+    let settled = false;
+    const finish = (r: { status: "ok"; files: string[] } | { status: "timeout" | "unavailable" }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
+
+    let child;
+    try {
+      child = spawn("rg", args, { cwd, shell: false, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+    } catch {
+      radarRgMissingPath = process.env.PATH ?? "";
+      resolve({ status: "unavailable" });
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let truncated = false;
+    const maxBytes = 64 * 1024;
+    const timer = setTimeout(() => {
+      try { process.platform === "win32" ? child.kill() : child.kill("SIGKILL"); } catch {}
+      finish({ status: "timeout" });
+    }, Math.max(1, timeoutMs));
+    timer.unref();
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (totalBytes >= maxBytes) { truncated = true; return; }
+      const take = chunk.length > maxBytes - totalBytes ? (truncated = true, chunk.subarray(0, maxBytes - totalBytes)) : chunk;
+      chunks.push(take);
+      totalBytes += take.length;
+    });
+    child.on("error", () => {
+      radarRgMissingPath = process.env.PATH ?? "";
+      finish({ status: "unavailable" });
+    });
+    child.on("close", (code) => {
+      if (code === 1 || (code !== 0 && totalBytes === 0)) { finish({ status: "ok", files: [] }); return; }
+      const lines = Buffer.concat(chunks).toString("utf8").split(/\r?\n/);
+      if (truncated && lines.length > 0) lines.pop();
+      finish({ status: "ok", files: lines.map(normRelMatch).filter(Boolean) });
+    });
+  });
+}
+
+async function scanSymbolsNodeFallback(
+  cwd: string,
+  symbols: string[],
+  editedRelKeys: Set<string>,
+  deadline: number,
+): Promise<string[]> {
+  const matchers = symbols.map((s) =>
+    /^\w+$/.test(s) ? new RegExp(`(?<![A-Za-z0-9_$])${s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_$])`) : null,
+  );
+  const matches: string[] = [];
+  const queue = [{ absDir: cwd, relDir: "", depth: 0 }];
+  let scanned = 0;
+
+  while (queue.length > 0 && scanned < 400 && Date.now() < deadline) {
+    const cur = queue.shift()!;
+    let entries;
+    try { entries = await fs.readdir(cur.absDir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      if (Date.now() >= deadline || scanned >= 400) break;
+      const name = entry.name;
+      if (entry.isDirectory()) {
+        if (name === ".tmp" || DEFAULT_IGNORE_DIRS.has(name) || cur.depth >= 6) continue;
+        queue.push({ absDir: path.join(cur.absDir, name), relDir: cur.relDir ? `${cur.relDir}/${name}` : name, depth: cur.depth + 1 });
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const rel = cur.relDir ? `${cur.relDir}/${name}` : name;
+      if (editedRelKeys.has(fsKey(rel))) continue;
+      scanned++;
+      try {
+        const absFile = path.join(cur.absDir, name);
+        const st = await fs.stat(absFile);
+        if (!st.isFile() || st.size === 0 || st.size > 256 * 1024) continue;
+        const buf = await fs.readFile(absFile);
+        if (isLikelyBinary(buf)) continue;
+        const text = buf.toString("utf8");
+        if (symbols.some((sym, i) => text.includes(sym) && (!matchers[i] || matchers[i]!.test(text)))) {
+          matches.push(rel);
+        }
+      } catch {}
+    }
+  }
+  return matches;
+}
+
+async function buildExportImpactHint(
+  plans: PlannedWrite[],
+  baseCwd: string,
+  canonicalBaseCwd: string,
+): Promise<string | null> {
+  try {
+    const symbols = collectChangedExportedSymbols(plans);
+    if (symbols.length === 0) return null;
+
+    const editedRelKeys = new Set<string>();
+    const editedAbsKeys = new Set<string>();
+    for (const p of plans) {
+      if (p.isNoOp) continue;
+      editedRelKeys.add(fsKey(normRelMatch(p.relPath)));
+      editedAbsKeys.add(fsKey(path.resolve(p.absPath)));
+      editedAbsKeys.add(fsKey(path.resolve(p.writeTargetPath)));
+    }
+
+    const deadline = Date.now() + RADAR_TIMEOUT_MS;
+    const skipRg = radarRgMissingPath !== null && radarRgMissingPath === (process.env.PATH ?? "");
+    let rawFiles: string[] | null = null;
+    if (!skipRg) {
+      const rgRes = await scanSymbolsWithRg(baseCwd, symbols, RADAR_TIMEOUT_MS);
+      if (rgRes.status === "timeout") return null;
+      if (rgRes.status === "ok") rawFiles = rgRes.files;
+    }
+    if (rawFiles === null) {
+      if (deadline - Date.now() <= 2) return null;
+      rawFiles = await scanSymbolsNodeFallback(baseCwd, symbols, editedRelKeys, deadline);
+    }
+
+    const otherSet = new Set<string>();
+    for (const rel of rawFiles) {
+      const clean = normRelMatch(rel);
+      if (!clean || editedRelKeys.has(fsKey(clean))) continue;
+      if (
+        editedAbsKeys.has(fsKey(path.resolve(baseCwd, clean))) ||
+        editedAbsKeys.has(fsKey(path.resolve(canonicalBaseCwd, clean)))
+      ) continue;
+      otherSet.add(clean);
+    }
+    const others = [...otherSet].sort();
+    if (others.length === 0) return null;
+
+    const symLabel = symbols.map((s) => `'${s}'`).join(", ");
+    const shown = others.slice(0, 4).join(", ");
+    const more = others.length > 4 ? ` (+${others.length - 4} more)` : "";
+    return `Impact hint: exported ${symLabel} changed — also referenced in ${others.length} other file(s): ${shown}${more}`;
+  } catch {
+    return null;
+  }
+}
+
+const TEST_NAME_RE = /\.(?:test|spec)\.[^.]+$|^test_[^/]+\.py$|_test\.go$/i;
+const JS_TEST_KINDS = ["test", "spec"] as const;
+const JS_TEST_EXTS = ["ts", "tsx", "js", "jsx", "mjs", "cjs"] as const;
+
+export function shellQuoteArg(arg: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === "win32") {
+    return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+  }
+  return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
+function formatVerifyRelPath(absPath: string, verifyCwd: string): string {
+  const rel = path.relative(verifyCwd, absPath) || path.basename(absPath);
+  return process.platform === "win32" ? rel : toPosixPath(rel);
+}
+
+async function isRegularFile(absPath: string): Promise<boolean> {
+  try { return (await fs.stat(absPath)).isFile(); } catch { return false; }
+}
+
+async function discoverMatchingTestFiles(
+  writtenPlans: PlannedWrite[],
+  baseCwd: string,
+  verifyCwd: string,
+): Promise<string[]> {
+  const discovered: string[] = [];
+  const seen = new Set<string>();
+  const add = (p: string) => {
+    const resolved = path.resolve(p);
+    const k = fsKey(resolved);
+    if (!seen.has(k)) { seen.add(k); discovered.push(resolved); }
+  };
+
+  const roots = [baseCwd];
+  if (fsKey(path.resolve(verifyCwd)) !== fsKey(path.resolve(baseCwd)) && isPathWithinDir(verifyCwd, baseCwd)) {
+    roots.push(verifyCwd);
+  }
+
+  for (const plan of writtenPlans) {
+    const base = path.basename(plan.absPath);
+    if (TEST_NAME_RE.test(base)) {
+      if (isPathWithinDir(plan.absPath, baseCwd) && (await isRegularFile(plan.absPath))) add(plan.absPath);
+      continue;
+    }
+    const ext = path.extname(base);
+    const stem = ext ? base.slice(0, -ext.length) : base;
+    if (!stem) continue;
+
+    const dir = path.dirname(plan.absPath);
+    const candidates: string[] = [];
+    const candSeen = new Set<string>();
+    const push = (p: string) => {
+      const r = path.resolve(p);
+      const k = fsKey(r);
+      if (isPathWithinDir(r, baseCwd) && !candSeen.has(k)) { candSeen.add(k); candidates.push(r); }
+    };
+
+    const jsDirs = [dir, path.join(dir, "__tests__")];
+    for (const root of roots) jsDirs.push(path.join(root, "test"), path.join(root, "tests"));
+    for (const d of jsDirs) {
+      for (const kind of JS_TEST_KINDS) {
+        for (const e of JS_TEST_EXTS) push(path.join(d, `${stem}.${kind}.${e}`));
+      }
+    }
+    push(path.join(dir, `test_${stem}.py`));
+    for (const root of roots) {
+      push(path.join(root, "tests", `test_${stem}.py`));
+      push(path.join(root, "test", `test_${stem}.py`));
+    }
+    push(path.join(dir, `${stem}_test.go`));
+
+    const flags = await Promise.all(candidates.map(isRegularFile));
+    for (let i = 0; i < candidates.length; i++) if (flags[i]) add(candidates[i]!);
+  }
+  return discovered;
+}
+
+async function resolveVerifyPlaceholders(
+  command: string,
+  writtenPlans: PlannedWrite[],
+  baseCwd: string,
+  verifyCwd: string,
+): Promise<{ skipped: false; command: string } | { skipped: true; message: string }> {
+  const wantsFiles = command.includes("{changed_files}");
+  const wantsTests = command.includes("{changed_tests}");
+  if (!wantsFiles && !wantsTests) return { skipped: false, command };
+
+  let resolved = command;
+  if (wantsTests) {
+    const tests = await discoverMatchingTestFiles(writtenPlans, baseCwd, verifyCwd);
+    if (tests.length === 0) {
+      return { skipped: true, message: "Verify [SKIPPED]: no matching test files found for changed file(s)" };
+    }
+    resolved = resolved.split("{changed_tests}").join(
+      tests.map((t) => shellQuoteArg(formatVerifyRelPath(t, verifyCwd))).join(" "),
+    );
+  }
+  if (wantsFiles) {
+    if (writtenPlans.length === 0) {
+      return { skipped: true, message: "Verify [SKIPPED]: no changed files were written" };
+    }
+    resolved = resolved.split("{changed_files}").join(
+      writtenPlans.map((p) => shellQuoteArg(formatVerifyRelPath(p.absPath, verifyCwd))).join(" "),
+    );
+  }
+  return { skipped: false, command: resolved };
 }
 
 function findUniqueWhitespaceNormalizedMatch(
@@ -2435,7 +2828,7 @@ export async function runApplyEdits(
 
   for (const p of plans) {
     if (!p.isNoOp) {
-      p.syntaxWarning = checkWrittenSyntax(p.relPath, p.newContent);
+      p.syntaxWarning = checkWrittenSyntax(p.relPath, p.newContent, baseCwd);
     }
   }
 
@@ -2486,10 +2879,64 @@ export async function runApplyEdits(
       : `Applied edits to ${plans.length} file(s):`;
   const appliedFull = `${header}\n${summaryLines.join("\n")}`;
 
+  // Export signature change radar (zero-cost on body-only edits; runs only after real writes succeed)
+  const impactHint = !input.dryRun
+    ? await buildExportImpactHint(plans, baseCwd, canonicalBaseCwd)
+    : null;
+
+  const appendImpactHintIfFits = (text: string, reservedSuffixBytes = 0): string => {
+    if (!impactHint) return text;
+    const candidate = `${text}\n\n${impactHint}`;
+    if (Buffer.byteLength(candidate, "utf8") + reservedSuffixBytes <= DEFAULT_INLINE_MAX_BYTES) {
+      return candidate;
+    }
+    return text;
+  };
+
   // Phase 3: optional inline verify
   if (!input.dryRun && validatedVerify) {
     const verifySpec = validatedVerify;
     const verifyCwd = verifySpec.cwd ? resolvePath(verifySpec.cwd, baseCwd) : baseCwd;
+    const writtenPlans = plans.filter((p) => !p.isNoOp);
+    const resolvedVerify = await resolveVerifyPlaceholders(
+      verifySpec.command,
+      writtenPlans,
+      baseCwd,
+      verifyCwd,
+    );
+
+    if (resolvedVerify.skipped) {
+      const skippedSection = `\n\n${resolvedVerify.message}`;
+      const remainingForApplied =
+        DEFAULT_INLINE_MAX_BYTES - Buffer.byteLength(skippedSection, "utf8");
+      const appliedSection = compactSummaryLinesToBytes(
+        header,
+        summaryLines,
+        noOpCount,
+        Math.max(64, remainingForApplied),
+      );
+      let finalText = `${appliedSection}${skippedSection}`;
+      if (Buffer.byteLength(finalText, "utf8") > DEFAULT_INLINE_MAX_BYTES) {
+        finalText = truncateWithByteNotice(finalText, DEFAULT_INLINE_MAX_BYTES);
+      }
+      finalText = appendImpactHintIfFits(finalText);
+      if (includeDiff && appliedSection === appliedFull) {
+        const diffBlocks = plans
+          .map((p) => p.diffText)
+          .filter((d): d is string => Boolean(d));
+        if (diffBlocks.length > 0) {
+          const remaining =
+            DEFAULT_INLINE_MAX_BYTES - Buffer.byteLength(finalText, "utf8") - 2;
+          const packedDiff = packCompactDiffsWithinBudget(diffBlocks, remaining);
+          if (packedDiff) {
+            finalText = `${finalText}\n\n${packedDiff}`;
+          }
+        }
+      }
+      return { text: finalText, isError: false };
+    }
+
+    const effectiveVerifyCmd = resolvedVerify.command;
     const timeoutCandidate: unknown = verifySpec.timeoutSec ?? input.verifyTimeoutSec;
     const rawTimeoutSec =
       (typeof timeoutCandidate === "number" ||
@@ -2505,7 +2952,7 @@ export async function runApplyEdits(
       ? Math.max(300, Math.min(7_500, Math.trunc(rawMaxVerifyChars)))
       : 4000;
 
-    const res = await runShellCommandAsync(verifySpec.command, {
+    const res = await runShellCommandAsync(effectiveVerifyCmd, {
       cwd: verifyCwd,
       timeoutMs,
     });
@@ -2517,7 +2964,7 @@ export async function runApplyEdits(
         : res.exitCode === 0
           ? "PASS"
           : `FAIL (${formatExitFailureLabel(res.exitCode, res.signal)})`;
-    const verifyPrefix = `\n\nVerify [${status} in ${res.durationMs}ms] \`${verifySpec.command}\`:\n`;
+    const verifyPrefix = `\n\nVerify [${status} in ${res.durationMs}ms] \`${effectiveVerifyCmd}\`:\n`;
     const preparedVerify = prepareCompactCommandOutput({
       stdout: res.stdout,
       stderr: res.stderr,
@@ -2616,7 +3063,7 @@ export async function runApplyEdits(
             ? `TIMED OUT\n${rawCombined}`
             : "TIMED OUT (no output)"
           : rawCombined || "(no output)";
-      const rawVerifySpill = `Verify [${status} in ${res.durationMs}ms] \`${verifySpec.command}\`:\n${rawVerifyBody}\n`;
+      const rawVerifySpill = `Verify [${status} in ${res.durationMs}ms] \`${effectiveVerifyCmd}\`:\n${rawVerifyBody}\n`;
       const reservation = reserveSpill({
         tool: "apply_edits",
         rawContent: rawVerifySpill,
@@ -2645,6 +3092,29 @@ export async function runApplyEdits(
       }
     }
 
+    // Inline ±2-line source hydration on verify failure when leftover budget allows (never evicts diagnostics)
+    if (status.startsWith("FAIL")) {
+      const spillBytes = Buffer.byteLength(spillFooter, "utf8");
+      const leftoverBytes =
+        DEFAULT_INLINE_MAX_BYTES - Buffer.byteLength(finalText, "utf8") - spillBytes - 2;
+      if (leftoverBytes >= 140) {
+        const hydrated = hydrateErrorContext(finalText, {
+          cwd: verifyCwd,
+          maxExtraChars: Math.min(1200, leftoverBytes),
+          maxExtraBytes: leftoverBytes,
+        });
+        if (hydrated) {
+          const candidate = `${finalText}\n\n${hydrated}`;
+          if (Buffer.byteLength(candidate, "utf8") + spillBytes <= DEFAULT_INLINE_MAX_BYTES) {
+            finalText = candidate;
+          }
+        }
+      }
+    }
+
+    // Lower priority than Applied/Verify/spillFooter: append impact hint only if it fits cleanly
+    finalText = appendImpactHintIfFits(finalText, Buffer.byteLength(spillFooter, "utf8"));
+
     // Priority: preserve verify diagnostics & applied summary first; only emit compact diff
     // in leftover budget when verify passed and the full applied summary fit without omission.
     if (includeDiff && status === "PASS" && appliedSection === appliedFull) {
@@ -2670,17 +3140,23 @@ export async function runApplyEdits(
     };
   }
 
-  if (includeDiff) {
+  let baseText =
+    Buffer.byteLength(appliedFull, "utf8") <= DEFAULT_INLINE_MAX_BYTES
+      ? appliedFull
+      : truncateWithByteNotice(appliedFull, DEFAULT_INLINE_MAX_BYTES);
+  baseText = appendImpactHintIfFits(baseText);
+
+  if (includeDiff && baseText.startsWith(appliedFull)) {
     const diffBlocks = plans
       .map((p) => p.diffText)
       .filter((d): d is string => Boolean(d));
-    const appliedBytes = Buffer.byteLength(appliedFull, "utf8");
-    if (diffBlocks.length > 0 && appliedBytes <= DEFAULT_INLINE_MAX_BYTES) {
-      const remaining = DEFAULT_INLINE_MAX_BYTES - appliedBytes - 2;
+    if (diffBlocks.length > 0) {
+      const remaining =
+        DEFAULT_INLINE_MAX_BYTES - Buffer.byteLength(baseText, "utf8") - 2;
       const packedDiff = packCompactDiffsWithinBudget(diffBlocks, remaining);
       if (packedDiff) {
         return {
-          text: `${appliedFull}\n\n${packedDiff}`,
+          text: `${baseText}\n\n${packedDiff}`,
           isError: false,
         };
       }
@@ -2688,7 +3164,7 @@ export async function runApplyEdits(
   }
 
   return {
-    text: truncateWithByteNotice(appliedFull, DEFAULT_INLINE_MAX_BYTES),
+    text: baseText,
     isError: false,
   };
 }

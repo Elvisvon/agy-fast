@@ -1378,4 +1378,107 @@ describe("session-start hook", () => {
       await fs.rm(tmpLazyWs, { recursive: true, force: true });
     }
   });
+
+  it("emits compact Env anchor for pnpm/ESM/vitest and uv/pytest while adding 0 B to plain directories", async () => {
+    const pnpmDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-env-pnpm-"));
+    const pnpmOverflowDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-env-pnpm-many-"));
+    const uvDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-env-uv-"));
+    const plainNoManifestDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-env-plain-"));
+
+    try {
+      // 1a. pnpm-lock.yaml + ESM + vitest + typecheck/lint already shown on Project: line (no duplicate scripts:)
+      await fs.writeFile(path.join(pnpmDir, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n", "utf8");
+      await fs.writeFile(
+        path.join(pnpmDir, "package.json"),
+        JSON.stringify({
+          name: "pnpm-esm-app",
+          type: "module",
+          scripts: { typecheck: "tsc --noEmit", test: "vitest run", lint: "eslint ." },
+          devDependencies: { vitest: "^3.0.0" },
+        }),
+        "utf8",
+      );
+      await fs.mkdir(path.join(pnpmDir, "src"), { recursive: true });
+      await fs.writeFile(path.join(pnpmDir, "src", "index.ts"), "export const ok = true;\n", "utf8");
+
+      const pnpmSnap = await buildWorkspaceSnapshot(pnpmDir);
+      assert.ok(pnpmSnap);
+      assert.ok(Buffer.byteLength(pnpmSnap, "utf8") <= 1500);
+      assert.match(
+        pnpmSnap,
+        /Project:\n  - package\.json \(pnpm-esm-app\) scripts: typecheck, test, lint\nEnv: pnpm \| ESM \| test: vitest(?:\n|$)/,
+      );
+      const pnpmEnvLine = pnpmSnap.split("\n").find((l) => l.startsWith("Env:")) ?? "";
+      assert.ok(pnpmEnvLine.length <= 96, `Env line exceeded 96 chars: ${pnpmEnvLine}`);
+
+      // 1b. When >12 scripts hide typecheck/test/lint from Project:, Env surfaces up to 3 verify scripts <= 96 chars
+      await fs.writeFile(path.join(pnpmOverflowDir, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n", "utf8");
+      await fs.writeFile(
+        path.join(pnpmOverflowDir, "package.json"),
+        JSON.stringify({
+          name: "pnpm-many-scripts",
+          type: "module",
+          scripts: {
+            dev: "vite",
+            start: "node dist/index.js",
+            clean: "rm -rf dist",
+            format: "prettier -w .",
+            preview: "vite preview",
+            codegen: "graphql-codegen",
+            docs: "typedoc",
+            seed: "node scripts/seed.js",
+            migrate: "prisma migrate dev",
+            release: "changeset publish",
+            analyze: "vite-bundle-visualizer",
+            storybook: "storybook dev",
+            typecheck: "tsc --noEmit",
+            test: "vitest run",
+            lint: "eslint .",
+            build: "vite build",
+          },
+          devDependencies: { vitest: "^3.0.0" },
+        }),
+        "utf8",
+      );
+      const overflowSnap = await buildWorkspaceSnapshot(pnpmOverflowDir);
+      assert.ok(overflowSnap);
+      assert.ok(Buffer.byteLength(overflowSnap, "utf8") <= 1500);
+      assert.match(
+        overflowSnap,
+        /^Env: pnpm \| ESM \| test: vitest \| scripts: typecheck, test, lint$/m,
+      );
+      const overflowEnvLine = overflowSnap.split("\n").find((l) => l.startsWith("Env:")) ?? "";
+      assert.ok(overflowEnvLine.length <= 96, `Env line exceeded 96 chars: ${overflowEnvLine}`);
+
+      // Even under tight byte capping (simulating huge repo), Env: anchor is preserved right after Project:
+      const cappedSnap = await buildWorkspaceSnapshot(pnpmOverflowDir, { maxChars: 360, maxBytes: 360 });
+      assert.ok(cappedSnap);
+      assert.ok(Buffer.byteLength(cappedSnap, "utf8") <= 360);
+      assert.match(cappedSnap, /^Env: pnpm \| ESM \| test: vitest \| scripts: typecheck, test, lint$/m);
+
+      // 2. uv.lock + pyproject.toml (pytest) renders Env: uv | test: pytest
+      await fs.writeFile(path.join(uvDir, "uv.lock"), "version = 1\n", "utf8");
+      await fs.writeFile(
+        path.join(uvDir, "pyproject.toml"),
+        "[project]\nname = 'demo-py'\n\n[tool.pytest.ini_options]\ntestpaths = ['tests']\n",
+        "utf8",
+      );
+      const uvSnap = await buildWorkspaceSnapshot(uvDir);
+      assert.ok(uvSnap);
+      assert.ok(Buffer.byteLength(uvSnap, "utf8") <= 1500);
+      assert.match(uvSnap, /^Env: uv \| test: pytest$/m);
+
+      // 3. Plain directory without manifests/lockfiles emits NO Env: line (0 B overhead)
+      await fs.writeFile(path.join(plainNoManifestDir, "README.md"), "# Notes\n", "utf8");
+      await fs.writeFile(path.join(plainNoManifestDir, "notes.txt"), "hello\n", "utf8");
+      const plainSnap = await buildWorkspaceSnapshot(plainNoManifestDir);
+      assert.ok(plainSnap);
+      assert.doesNotMatch(plainSnap, /^Env:/m);
+    } finally {
+      await fs.rm(pnpmDir, { recursive: true, force: true });
+      await fs.rm(pnpmOverflowDir, { recursive: true, force: true });
+      await fs.rm(uvDir, { recursive: true, force: true });
+      await fs.rm(plainNoManifestDir, { recursive: true, force: true });
+    }
+  });
 });

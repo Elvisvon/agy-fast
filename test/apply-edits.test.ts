@@ -7,6 +7,7 @@ import {
   isGitInternalPath,
   isPathWithinDir,
   runApplyEdits,
+  shellQuoteArg,
   type FileEdit,
 } from "../src/tools/apply-edits.js";
 
@@ -3028,6 +3029,424 @@ describe("apply_edits", () => {
       else process.env.AGY_FAST_CHECKPOINTS = prevCkpt;
       await fs.rm(sentinelDir, { recursive: true, force: true });
       await fs.rm(ckptCacheDir, { recursive: true, force: true });
+    }
+  });
+
+  it("emits export signature change radar hint for untouched callers, stays silent on body-only or co-edited batches, and supports Node fallback", async () => {
+    const radarDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-radar-"));
+    const prevPath = process.env.PATH;
+    try {
+      await fs.mkdir(path.join(radarDir, "src"), { recursive: true });
+      await fs.mkdir(path.join(radarDir, "pkg"), { recursive: true });
+      await fs.mkdir(path.join(radarDir, "dist"), { recursive: true });
+      await fs.mkdir(path.join(radarDir, "node_modules", "dep"), { recursive: true });
+
+      await fs.writeFile(
+        path.join(radarDir, "src", "math.ts"),
+        "export function computeDiscount(price: number): number {\n  return price * 0.9;\n}\n",
+        "utf8",
+      );
+      for (const caller of ["cart.ts", "checkout.ts", "invoice.ts", "report.ts", "summary.ts"]) {
+        await fs.writeFile(
+          path.join(radarDir, "src", caller),
+          `import { computeDiscount } from "./math.js";\nexport const v = computeDiscount(100);\n`,
+          "utf8",
+        );
+      }
+      // Substring-only identifier and ignored dirs must not produce false positives
+      await fs.writeFile(
+        path.join(radarDir, "src", "unrelated.ts"),
+        "export const computeDiscountedPrice = 1;\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(radarDir, "dist", "bundle.js"),
+        "computeDiscount(1);\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(radarDir, "node_modules", "dep", "index.js"),
+        "computeDiscount(1);\n",
+        "utf8",
+      );
+
+      // Python, Go, Rust fixtures
+      await fs.writeFile(
+        path.join(radarDir, "src", "utils.py"),
+        "def parse_record(raw):\n    return raw.strip()\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(radarDir, "src", "consumer.py"),
+        "from utils import parse_record\nparse_record('x')\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(radarDir, "pkg", "api.go"),
+        "package pkg\nfunc FetchUser(id string) error {\n\treturn nil\n}\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(radarDir, "pkg", "main.go"),
+        "package pkg\nfunc run() { _ = FetchUser(\"1\") }\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(radarDir, "src", "lib.rs"),
+        "pub fn build_index(n: usize) -> usize {\n    n + 1\n}\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(radarDir, "src", "bin.rs"),
+        "fn main() { let _ = build_index(1); }\n",
+        "utf8",
+      );
+
+      // 1. Body-only edit emits NOTHING
+      const bodyOnlyRes = await runApplyEdits({
+        cwd: radarDir,
+        edits: [
+          {
+            path: "src/math.ts",
+            hunks: [{ target: "return price * 0.9;", replacement: "return price * 0.85;" }],
+          },
+        ],
+      });
+      assert.equal(bodyOnlyRes.isError, false, bodyOnlyRes.text);
+      assert.doesNotMatch(bodyOnlyRes.text, /Impact hint:/);
+
+      // 2. dryRun on signature change emits NOTHING
+      const drySigRes = await runApplyEdits({
+        cwd: radarDir,
+        dryRun: true,
+        edits: [
+          {
+            path: "src/math.ts",
+            hunks: [
+              {
+                target: "export function computeDiscount(price: number): number {",
+                replacement: "export function computeDiscount(price: number, rate: number): number {",
+              },
+            ],
+          },
+        ],
+      });
+      assert.equal(drySigRes.isError, false, drySigRes.text);
+      assert.doesNotMatch(drySigRes.text, /Impact hint:/);
+
+      // 3. Real exported signature change lists up to 4 untouched callers + (+1 more), excluding dist/node_modules/unrelated
+      const sigRes = await runApplyEdits({
+        cwd: radarDir,
+        edits: [
+          {
+            path: "src/math.ts",
+            hunks: [
+              {
+                target: "export function computeDiscount(price: number): number {",
+                replacement: "export function computeDiscount(price: number, rate: number): number {",
+              },
+            ],
+          },
+        ],
+      });
+      assert.equal(sigRes.isError, false, sigRes.text);
+      assert.match(
+        sigRes.text,
+        /Impact hint: exported 'computeDiscount' changed — also referenced in 5 other file\(s\): src\/cart\.ts, src\/checkout\.ts, src\/invoice\.ts, src\/report\.ts \(\+1 more\)/,
+      );
+      assert.doesNotMatch(sigRes.text, /unrelated\.ts/);
+      assert.doesNotMatch(sigRes.text, /dist\/bundle\.js/);
+
+      // 4. Newly created file does not trigger radar
+      const createRes = await runApplyEdits({
+        cwd: radarDir,
+        edits: [{ path: "src/new-mod.ts", create: "export function computeDiscount() {}\n" }],
+      });
+      assert.equal(createRes.isError, false, createRes.text);
+      assert.doesNotMatch(createRes.text, /Impact hint:/);
+
+      // 5. Python / Go / Rust public declarations fire radar when callers are untouched
+      const multiLangRes = await runApplyEdits({
+        cwd: radarDir,
+        edits: [
+          {
+            path: "src/utils.py",
+            hunks: [{ target: "def parse_record(raw):", replacement: "def parse_record(raw, strict=False):" }],
+          },
+          {
+            path: "pkg/api.go",
+            hunks: [{ target: "func FetchUser(id string) error {", replacement: "func FetchUser(id string, retry bool) error {" }],
+          },
+          {
+            path: "src/lib.rs",
+            hunks: [{ target: "pub fn build_index(n: usize) -> usize {", replacement: "pub fn build_index(n: usize, cap: usize) -> usize {" }],
+          },
+        ],
+      });
+      assert.equal(multiLangRes.isError, false, multiLangRes.text);
+      assert.match(
+        multiLangRes.text,
+        /Impact hint: exported 'parse_record', 'FetchUser', 'build_index' changed — also referenced in 3 other file\(s\): pkg\/main\.go, src\/bin\.rs, src\/consumer\.py/,
+      );
+
+      // 6. Silent when all referencing files are edited in the same batch
+      const coEditedRes = await runApplyEdits({
+        cwd: radarDir,
+        edits: [
+          {
+            path: "src/utils.py",
+            hunks: [{ target: "def parse_record(raw, strict=False):", replacement: "def parse_record(raw, strict=True):" }],
+          },
+          {
+            path: "src/consumer.py",
+            hunks: [{ target: "parse_record('x')", replacement: "parse_record('x', True)" }],
+          },
+        ],
+      });
+      assert.equal(coEditedRes.isError, false, coEditedRes.text);
+      assert.doesNotMatch(coEditedRes.text, /Impact hint:/);
+
+      // 7. Node fallback works when rg is unavailable (empty PATH)
+      process.env.PATH = "";
+      const fallbackRes = await runApplyEdits({
+        cwd: radarDir,
+        edits: [
+          {
+            path: "pkg/api.go",
+            hunks: [{ target: "func FetchUser(id string, retry bool) error {", replacement: "func FetchUser(id int) error {" }],
+          },
+        ],
+      });
+      assert.equal(fallbackRes.isError, false, fallbackRes.text);
+      assert.match(
+        fallbackRes.text,
+        /Impact hint: exported 'FetchUser' changed — also referenced in 1 other file\(s\): pkg\/main\.go/,
+      );
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      await fs.rm(radarDir, { recursive: true, force: true });
+    }
+  });
+
+  it("expands {changed_files} and {changed_tests} placeholders safely in verify and skips cleanly when no tests match", async () => {
+    // 1. Unit checks for shellQuoteArg on POSIX & Windows
+    assert.equal(shellQuoteArg("src/my file.ts", "linux"), "'src/my file.ts'");
+    assert.equal(shellQuoteArg("src/it's.ts", "linux"), "'src/it'\\''s.ts'");
+    assert.equal(shellQuoteArg("src/my file.ts", "win32"), '"src/my file.ts"');
+    assert.equal(shellQuoteArg('a"b\\', "win32"), '"a\\"b\\\\"');
+
+    const phDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-placeholders-"));
+    try {
+      await fs.mkdir(path.join(phDir, "src", "tools"), { recursive: true });
+      await fs.mkdir(path.join(phDir, "test"), { recursive: true });
+      await fs.mkdir(path.join(phDir, "tests"), { recursive: true });
+      await fs.mkdir(path.join(phDir, "pkg"), { recursive: true });
+      await fs.mkdir(path.join(phDir, "py"), { recursive: true });
+
+      await fs.writeFile(path.join(phDir, "src", "my util.ts"), "export const v = 1;\n", "utf8");
+      await fs.writeFile(path.join(phDir, "src", "noop.ts"), "export const n = 1;\n", "utf8");
+      await fs.writeFile(path.join(phDir, "src", "tools", "calc.mjs"), "export const add = (a, b) => a + b;\n", "utf8");
+      await fs.writeFile(
+        path.join(phDir, "test", "calc.test.mjs"),
+        'import assert from "node:assert/strict";\nimport { test } from "node:test";\nimport { add } from "../src/tools/calc.mjs";\ntest("add works", () => { assert.equal(add(2, 3), 5); });\n',
+        "utf8",
+      );
+      await fs.writeFile(path.join(phDir, "src", "lonely.ts"), "export const alone = 1;\n", "utf8");
+      await fs.writeFile(path.join(phDir, "pkg", "svc.go"), "package pkg\n", "utf8");
+      await fs.writeFile(path.join(phDir, "pkg", "svc_test.go"), "package pkg\n", "utf8");
+      await fs.writeFile(path.join(phDir, "py", "parser.py"), "X = 1\n", "utf8");
+      await fs.writeFile(path.join(phDir, "tests", "test_parser.py"), "def test_x(): pass\n", "utf8");
+
+      const echoArgsCmd = `${JSON.stringify(process.execPath)} -e "console.log(JSON.stringify(process.argv.slice(1)))" --`;
+
+      // 2. {changed_files} quotes filenames with spaces safely and excludes no-op files
+      const filesRes = await runApplyEdits({
+        cwd: phDir,
+        edits: [
+          { path: "src/my util.ts", hunks: [{ target: "v = 1;", replacement: "v = 2;" }] },
+          { path: "src/noop.ts", hunks: [{ target: "n = 1;", replacement: "n = 1;" }] },
+        ],
+        verify: `${echoArgsCmd} {changed_files}`,
+      });
+      assert.equal(filesRes.isError, false, filesRes.text);
+      assert.match(filesRes.text, /Verify \[PASS in \d+ms\]/);
+      assert.ok(
+        filesRes.text.includes('["src/my util.ts"]') || filesRes.text.includes('["src\\\\my util.ts"]'),
+        `Expected quoted spaced path in verify output, got:\n${filesRes.text}`,
+      );
+      assert.doesNotMatch(filesRes.text, /noop\.ts"/);
+
+      // 3. {changed_tests} discovers test/calc.test.mjs for src/tools/calc.mjs and actually runs it
+      const runTestRes = await runApplyEdits({
+        cwd: phDir,
+        edits: [
+          {
+            path: "src/tools/calc.mjs",
+            hunks: [{ target: "a + b;", replacement: "(a + b);" }],
+          },
+        ],
+        verify: `${JSON.stringify(process.execPath)} --test {changed_tests}`,
+      });
+      assert.equal(runTestRes.isError, false, runTestRes.text);
+      assert.match(runTestRes.text, /Verify \[PASS in \d+ms\]/);
+      assert.match(runTestRes.text, /calc\.test\.mjs/);
+
+      // 4. {changed_tests} includes edited test files directly, deduplicates, and finds Python/Go tests
+      const multiTestRes = await runApplyEdits({
+        cwd: phDir,
+        edits: [
+          { path: "src/tools/calc.mjs", hunks: [{ target: "(a + b);", replacement: "a + b;" }] },
+          { path: "test/calc.test.mjs", hunks: [{ target: "add(2, 3), 5", replacement: "add(2, 3), 5 /* ok */" }] },
+          { path: "py/parser.py", hunks: [{ target: "X = 1", replacement: "X = 2" }] },
+          { path: "pkg/svc.go", hunks: [{ target: "package pkg", replacement: "package pkg // v2" }] },
+        ],
+        verify: `${echoArgsCmd} {changed_tests}`,
+      });
+      assert.equal(multiTestRes.isError, false, multiTestRes.text);
+      assert.match(multiTestRes.text, /Verify \[PASS in \d+ms\]/);
+      const arrMatch = /\[[^\n]+\]/.exec(multiTestRes.text.split("`:\n")[1] ?? "");
+      assert.ok(arrMatch, `Expected JSON args array in output:\n${multiTestRes.text}`);
+      const expandedArgs = (JSON.parse(arrMatch[0]!) as string[]).map((p) => p.replace(/\\/g, "/"));
+      assert.deepEqual(expandedArgs, [
+        "test/calc.test.mjs",
+        "tests/test_parser.py",
+        "pkg/svc_test.go",
+      ]);
+
+      // 5. {changed_tests} with 0 matching test files skips cleanly without running broken command
+      const skipRes = await runApplyEdits({
+        cwd: phDir,
+        edits: [
+          { path: "src/lonely.ts", hunks: [{ target: "alone = 1;", replacement: "alone = 2;" }] },
+        ],
+        verify: `${JSON.stringify(process.execPath)} -e "console.log('SHOULD_NOT_RUN'); process.exit(1)" -- {changed_tests}`,
+      });
+      assert.equal(skipRes.isError, false, skipRes.text);
+      assert.match(skipRes.text, /Verify \[SKIPPED\]: no matching test files found for changed file\(s\)/);
+      assert.doesNotMatch(skipRes.text, /SHOULD_NOT_RUN/);
+    } finally {
+      await fs.rm(phDir, { recursive: true, force: true });
+    }
+  });
+
+  it("runs opportunistic zero-dep TypeScript syntax sentinel when node_modules/typescript is present and fails open when absent", async () => {
+    const tsDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ts-sentinel-"));
+    const noTsDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-no-ts-sentinel-"));
+    try {
+      const repoTsDir = path.resolve("node_modules", "typescript");
+      await fs.mkdir(path.join(tsDir, "node_modules"), { recursive: true });
+      let linkedTs = false;
+      try {
+        await fs.symlink(
+          repoTsDir,
+          path.join(tsDir, "node_modules", "typescript"),
+          process.platform === "win32" ? "junction" : "dir",
+        );
+        linkedTs = true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (process.platform !== "win32" || (code !== "EPERM" && code !== "ENOTSUP")) {
+          throw err;
+        }
+      }
+
+      if (linkedTs) {
+        await fs.writeFile(
+          path.join(tsDir, "ok.ts"),
+          "export function greet(name: string): string {\n  return `hi ${name}`;\n}\n",
+          "utf8",
+        );
+        await fs.writeFile(
+          path.join(tsDir, "bad.ts"),
+          "export const x = 1;\nexport function broken(a: number): number {\n  return a;\n}\n",
+          "utf8",
+        );
+        await fs.writeFile(
+          path.join(tsDir, "view.tsx"),
+          "export const View = () => <div>ok</div>;\n",
+          "utf8",
+        );
+
+        const res = await runApplyEdits({
+          cwd: tsDir,
+          edits: [
+            { path: "ok.ts", hunks: [{ target: "hi ${name}", replacement: "hello ${name}" }] },
+            {
+              path: "bad.ts",
+              hunks: [
+                {
+                  target: "export function broken(a: number): number {",
+                  replacement: "export function broken(a: number {",
+                },
+              ],
+            },
+            {
+              path: "view.tsx",
+              hunks: [{ target: "<div>ok</div>", replacement: "<div>bad</span>" }],
+            },
+          ],
+        });
+        assert.equal(res.isError, false, res.text);
+        assert.doesNotMatch(res.text, /ok\.ts:.*\[syntax warning:/);
+        assert.match(res.text, /bad\.ts:.*\[syntax warning: L2:/);
+        assert.match(res.text, /view\.tsx:.*\[syntax warning: L1:/);
+      }
+
+      // Without node_modules/typescript in cwd, broken .ts fails open silently
+      await fs.writeFile(path.join(noTsDir, "bad.ts"), "export function f() { return 1; }\n", "utf8");
+      const noTsRes = await runApplyEdits({
+        cwd: noTsDir,
+        edits: [
+          {
+            path: "bad.ts",
+            hunks: [{ target: "return 1; }", replacement: "return 1;" }],
+          },
+        ],
+      });
+      assert.equal(noTsRes.isError, false, noTsRes.text);
+      assert.doesNotMatch(noTsRes.text, /\[syntax warning:/);
+    } finally {
+      await fs.rm(tsDir, { recursive: true, force: true });
+      await fs.rm(noTsDir, { recursive: true, force: true });
+    }
+  });
+
+  it("hydrates ±2 lines of source context on structured verify failure within 8800B budget", async () => {
+    const hydDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-verify-hyd-"));
+    try {
+      const target = path.join(hydDir, "src", "broken.ts");
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.writeFile(
+        target,
+        [
+          "export function compute(x: number): number {",
+          "  const doubled = x * 2;",
+          "  return doubled;",
+          "}",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const failCmd = `${JSON.stringify(process.execPath)} -e "console.error('src/broken.ts(3,10): error TS2322: Type string is not assignable to type number.'); process.exit(2)"`;
+      const res = await runApplyEdits({
+        cwd: hydDir,
+        edits: [
+          {
+            path: "src/broken.ts",
+            hunks: [{ target: "return doubled;", replacement: 'return "oops";' }],
+          },
+        ],
+        verify: failCmd,
+      });
+      assert.equal(res.isError, false, res.text);
+      assert.match(res.text, /Verify \[FAIL/);
+      assert.match(res.text, /Source context:/);
+      assert.match(res.text, /@ src\/broken\.ts:1-4/);
+      assert.match(res.text, /> 3:   return "oops";/);
+      assert.ok(Buffer.byteLength(res.text, "utf8") <= 8_800);
+    } finally {
+      await fs.rm(hydDir, { recursive: true, force: true });
     }
   });
 });

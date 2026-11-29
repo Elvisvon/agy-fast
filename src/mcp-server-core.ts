@@ -471,7 +471,13 @@ function inferCwdFromExplicitAbsoluteTargets(
     if (!queries || queries.length === 0) return null;
     for (const q of queries) {
       if (!q || typeof q !== "object" || Array.isArray(q)) return null;
-      const p = (q as Record<string, unknown>).path;
+      const qObj = q as Record<string, unknown>;
+      const p =
+        typeof qObj.path === "string" && qObj.path.trim()
+          ? qObj.path
+          : qObj.type === "related"
+            ? qObj.pattern
+            : undefined;
       if (typeof p !== "string" || !isFullAbsolutePath(p.trim())) return null;
       absTargets.push(p.trim());
     }
@@ -722,7 +728,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "batch_search",
       description:
-        "Parallel search: literal text, regex, fuzzy paths, glob (*/{a,b}, no |), read-only git. Absolute cwd if no roots/list (Desktop 2.0 Hub). path rel/abs file/dir; glob filters text/regex; fileType lang/ext (text/regex/fuzzy). multiline spans lines (dot too); count/file=lines or multiline occurrences. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=8500 (8800B UTF-8 max); glob sortBy=path (mtime newest).",
+        "Parallel search: text, regex, symbol (def-first), related (imports/tests/git co-change), fuzzy, glob (*/{a,b}, no |), read-only git. enclosing expands symbol block. Absolute cwd if no roots/list. path rel/abs; glob/fileType filter; multiline spans lines. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=8500 (8800B max); glob sortBy=path.",
       inputSchema: {
         type: "object",
         properties: {
@@ -736,7 +742,7 @@ export function createAgyFastServer(
               properties: {
                 type: {
                   type: "string",
-                  enum: ["text", "regex", "glob", "fuzzy", "git"],
+                  enum: ["text", "regex", "glob", "fuzzy", "git", "symbol", "related"],
                 },
                 pattern: { type: "string" },
                 path: { type: "string" },
@@ -751,6 +757,7 @@ export function createAgyFastServer(
                 caseSensitive: { type: "boolean" },
                 contextLines: { type: "integer", minimum: 0, maximum: 10 },
                 maxResults: { type: "integer", minimum: 1, maximum: 200 },
+                enclosing: { type: "boolean" },
               },
               required: ["type", "pattern"],
             },
@@ -837,7 +844,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "quick_outline",
       description:
-        "Fast symbol/section line-range outlines for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 10-20, max 40) before parallel ranged read_file(StartLine, EndLine). Flat paths-only schema. Absolute cwd if no roots/list (Desktop 2.0 Hub). maxChars default 8500; 8800 UTF-8 bytes total.",
+        "Fast symbol/section outlines or signatures-only skeleton (mode='skeleton') for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; max 40) before ranged read_file. Absolute cwd if no roots/list (Desktop 2.0 Hub). maxChars default 8500; 8800 UTF-8 bytes total.",
       inputSchema: {
         type: "object",
         properties: {
@@ -848,6 +855,7 @@ export function createAgyFastServer(
             maxItems: 40,
             items: { type: "string" },
           },
+          mode: { type: "string", enum: ["outline", "skeleton"] },
           maxChars: { type: "integer", minimum: 1000, maximum: 8800 },
         },
         required: ["paths"],

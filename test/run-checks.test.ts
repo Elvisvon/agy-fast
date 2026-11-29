@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { runChecks } from "../src/tools/run-checks.js";
+import { hydrateErrorContext } from "../src/utils/error-hydrate.js";
 import {
   buildPowerShellUtf8Command,
   decodeProcessOutput,
@@ -1155,6 +1157,238 @@ describe("run_checks", () => {
     } finally {
       if (prevSpill === undefined) delete process.env.AGY_FAST_SPILL;
       else process.env.AGY_FAST_SPILL = prevSpill;
+    }
+  });
+
+  it("hydrates ±2 source lines on compact failures for tsc/go/python diagnostics while respecting frames, security, and budgets", async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-hydrate-"));
+    const projDir = path.join(tmpRoot, "proj");
+    const subPkgDir = path.join(projDir, "packages", "api");
+    await fs.mkdir(path.join(projDir, "src"), { recursive: true });
+    await fs.mkdir(path.join(subPkgDir, "src"), { recursive: true });
+
+    try {
+      // Fixture files inside projDir
+      await fs.writeFile(
+        path.join(projDir, "src", "calc.ts"),
+        [
+          "export function compute(x: number): number {",
+          "  const step1 = x + 1;",
+          "  const step2 = step1 * 2;",
+          "  const broken: number = 'not-a-number';",
+          "  const step3 = step2 + broken;",
+          "  return step3;",
+          "}",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(projDir, "main.go"),
+        [
+          "package main",
+          "",
+          "func main() {",
+          "  x := missingHelper()",
+          "  println(x)",
+          "}",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(projDir, "app.py"),
+        [
+          "def run():",
+          "    a = 1",
+          "    return a / 0",
+          "    # after",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(subPkgDir, "src", "handler.ts"),
+        [
+          "export function handle() {",
+          "  const val = 'subpkg-line2';",
+          "  return val;",
+          "}",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      // Outside-cwd secret file + escaping symlink + binary file
+      const outsidePath = path.join(tmpRoot, "secret.ts");
+      await fs.writeFile(outsidePath, "const SECRET_TOKEN = 'LEAKED_OUTSIDE';\n", "utf8");
+      await fs.writeFile(
+        path.join(projDir, "binary.bin"),
+        Buffer.from([0x61, 0x00, 0x62, 0x0a]),
+      );
+      let symlinkCreated = false;
+      try {
+        await fs.symlink(outsidePath, path.join(projDir, "src", "escape-link.ts"));
+        symlinkCreated = true;
+      } catch {
+        // Ignore symlink permission failures on restricted Windows environments
+      }
+
+      // 1. tsc + go-style errors in run_checks compact mode hydrate ±2 source lines
+      const res = await runChecks({
+        cwd: projDir,
+        outputMode: "compact",
+        commands: [
+          {
+            name: "tsc-check",
+            command: `${nodeBin} -e "console.error('src/calc.ts(4,9): error TS2322: Type string is not assignable to type number.'); process.exit(1)"`,
+          },
+          {
+            name: "go-check",
+            command: `${nodeBin} -e "console.error('main.go:4:8: error: undefined: missingHelper'); process.exit(1)"`,
+          },
+          {
+            name: "subpkg-check",
+            cwd: "packages/api",
+            command: `${nodeBin} -e "console.error('src/handler.ts:2:9: error TS2304: bad ref'); process.exit(1)"`,
+          },
+        ],
+      });
+      assert.equal(res.isError, false);
+      assert.ok(Buffer.byteLength(res.text, "utf8") <= 8_800);
+      assert.match(res.text, /Source context:\n@ src\/calc\.ts:2-6/);
+      assert.match(res.text, /  2:   const step1 = x \+ 1;/);
+      assert.match(res.text, /> 4:   const broken: number = 'not-a-number';/);
+      assert.match(res.text, /  6:   return step3;/);
+      assert.match(res.text, /@ main\.go:2-6/);
+      assert.match(res.text, /> 4:   x := missingHelper\(\)/);
+      assert.match(res.text, /@ src\/handler\.ts:1-4/);
+      assert.match(res.text, /> 2:   const val = 'subpkg-line2';/);
+
+      // 2. Python traceback hydration + deduplication + maxSites (default 3)
+      const pyHydrated = hydrateErrorContext(
+        [
+          "Traceback (most recent call last):",
+          '  File "app.py", line 3, in run',
+          '  File "app.py", line 3, in run',
+          "ZeroDivisionError: division by zero",
+        ].join("\n"),
+        { cwd: projDir, maxExtraChars: 600 },
+      );
+      assert.ok(pyHydrated);
+      assert.match(pyHydrated, /Source context:\n@ app\.py:1-4/);
+      assert.match(pyHydrated, /> 3:     return a \/ 0/);
+      assert.equal((pyHydrated.match(/@ app\.py:/g) ?? []).length, 1);
+
+      const fourSites = hydrateErrorContext(
+        [
+          "src/calc.ts(1,1): error TS1: a",
+          "src/calc.ts(3,1): error TS2: b",
+          "src/calc.ts(5,1): error TS3: c",
+          "src/calc.ts(7,1): error TS4: d",
+        ].join("\n"),
+        { cwd: projDir, maxExtraChars: 2000 },
+      );
+      assert.ok(fourSites);
+      assert.equal((fourSites.match(/@ src\/calc\.ts:/g) ?? []).length, 3);
+
+      // Oversized (> 512 KiB) files are skipped safely
+      await fs.writeFile(path.join(projDir, "huge.ts"), "const x = 1;\n".repeat(45_000), "utf8");
+      assert.equal(
+        hydrateErrorContext("huge.ts(1,1): error TS1: huge", {
+          cwd: projDir,
+          maxExtraChars: 1000,
+        }),
+        null,
+      );
+
+      // 3. Skip hydration when failure output already contains rendered source code frames
+      const framedRes = await runChecks({
+        cwd: projDir,
+        outputMode: "compact",
+        commands: [
+          {
+            name: "vitest-frame",
+            command: `${nodeBin} -e "console.error('src/calc.ts:4:9: error TS2322: mismatch\\n  3 | const step2 = step1 * 2;\\n> 4 | const broken = 1;'); process.exit(1)"`,
+          },
+        ],
+      });
+      assert.equal(framedRes.isError, false);
+      assert.doesNotMatch(framedRes.text, /Source context:/);
+      assert.equal(
+        hydrateErrorContext(
+          "error[E0308]: mismatched\n --> src/calc.ts:4:9\n  |\n4 | const broken = 1;\n",
+          { cwd: projDir, maxExtraChars: 500 },
+        ),
+        null,
+      );
+
+      // 4. Security: ignore files outside cwd, escaping symlinks, binary files, and out-of-range lines
+      const outsideErr = [
+        "../secret.ts:1:1: error: traversal attempt",
+        `${outsidePath}:1:1: error: absolute outside`,
+        ...(symlinkCreated ? ["src/escape-link.ts:1:1: error: symlink escape"] : []),
+        "binary.bin:1:1: error: binary file",
+        "src/calc.ts(999,1): error TS2304: out of bounds",
+      ].join("\n");
+      assert.equal(
+        hydrateErrorContext(outsideErr, { cwd: projDir, maxExtraChars: 1000 }),
+        null,
+      );
+      const secRes = await runChecks({
+        cwd: projDir,
+        outputMode: "compact",
+        commands: [
+          {
+            name: "sec-check",
+            command: `${nodeBin} -e "console.error('../secret.ts:1:1: error: bad'); process.exit(1)"`,
+          },
+        ],
+      });
+      assert.doesNotMatch(secRes.text, /LEAKED_OUTSIDE/);
+      assert.doesNotMatch(secRes.text, /Source context:/);
+
+      // 5. Never exceed maxChars or 8800 UTF-8 bytes and skip hydration when leftover budget < 140
+      assert.equal(
+        hydrateErrorContext("src/calc.ts(4,9): error TS2322: bad", {
+          cwd: projDir,
+          maxExtraChars: 119,
+        }),
+        null,
+      );
+      const cjkFile = path.join(projDir, "src", "cjk.ts");
+      await fs.writeFile(
+        cjkFile,
+        Array.from({ length: 10 }, (_, i) => `const 行_${i} = "${"中文测试🚀".repeat(50)}";`).join("\n") + "\n",
+        "utf8",
+      );
+      const tightBudgetRes = await runChecks({
+        cwd: projDir,
+        outputMode: "compact",
+        maxChars: 500,
+        commands: [
+          {
+            name: "tight-err",
+            command: `${nodeBin} -e "console.error('src/cjk.ts(5,1): error TS2322: ' + 'E'.repeat(210)); process.exit(1)"`,
+          },
+        ],
+      });
+      assert.equal(tightBudgetRes.isError, false);
+      assert.ok(tightBudgetRes.text.length <= 500, `Exceeded 500 chars: ${tightBudgetRes.text.length}`);
+      assert.ok(Buffer.byteLength(tightBudgetRes.text, "utf8") <= 8_800);
+      assert.match(tightBudgetRes.text, /E{210}/);
+      assert.doesNotMatch(tightBudgetRes.text, /truncated/);
+      assert.doesNotMatch(tightBudgetRes.text, /Source context:/);
+
+      // Long CJK/emoji lines capped <=160 chars & no lone surrogates
+      const cjkHydrated = hydrateErrorContext("src/cjk.ts(5,1): error TS2322: bad", {
+        cwd: projDir,
+        maxExtraChars: 1200,
+        maxExtraBytes: 1200,
+      });
+      assert.ok(cjkHydrated);
+      assert.ok(cjkHydrated.length <= 1200);
+      assert.ok(Buffer.byteLength(cjkHydrated, "utf8") <= 1200);
+      const loneSurrogateRe =
+        /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+      assert.equal(loneSurrogateRe.test(cjkHydrated), false);
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
     }
   });
 });

@@ -466,12 +466,12 @@ describe("agy-fast --cli direct runner", () => {
 
     // 3. Unknown search flag surfaces valid search flags in 1-line hint
     const badSearchFlag = await runCliSubprocess(
-      ["search", "--symbol", "add"],
+      ["search", "--bogus-flag", "add"],
       { cwd: tmpDir },
     );
     assert.equal(badSearchFlag.code, 1);
-    assert.match(badSearchFlag.stderr, /Unknown option '--symbol' for 'batch_search'/);
-    assert.match(badSearchFlag.stderr, /Valid flags:.*--text.*--query.*--path.*--paths.*--ignore-case/);
+    assert.match(badSearchFlag.stderr, /Unknown option '--bogus-flag' for 'batch_search'/);
+    assert.match(badSearchFlag.stderr, /Valid flags:.*--text.*--symbol.*--related.*--query.*--path.*--paths.*--ignore-case/);
 
     // 4. Duplicate --file / --from-file and JSON + shorthand/positional mixing fail fast
     const dupFileRes = await runCliSubprocess(
@@ -523,5 +523,24 @@ describe("agy-fast --cli direct runner", () => {
     );
     assert.equal(code, 0, errText);
     assert.equal(await fs.readFile(inProcTarget, "utf8"), "export const ip = 2;\n");
+  });
+
+  it("supports --symbol, --related, --enclosing on --cli search and --skeleton on --cli outline", async () => {
+    const resSearch = await runCliSubprocess(
+      ["search", "--enclosing", "--symbol", "multiply", "--related", "src/math.ts"],
+      { cwd: tmpDir },
+    );
+    assert.equal(resSearch.code, 0, resSearch.stderr);
+    assert.match(resSearch.stdout, /Query 1 \[symbol\] multiply/);
+    assert.match(resSearch.stdout, /function multiply/);
+    assert.match(resSearch.stdout, /Query 2 \[related\] src\/math\.ts/);
+
+    const resSkel = await runCliSubprocess(
+      ["outline", "--skeleton", "src/math.ts"],
+      { cwd: tmpDir },
+    );
+    assert.equal(resSkel.code, 0, resSkel.stderr);
+    assert.match(resSkel.stdout, /## Skeleton: src\/math\.ts/);
+    assert.match(resSkel.stdout, /function multiply/);
   });
 });

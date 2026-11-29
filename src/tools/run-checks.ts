@@ -9,6 +9,7 @@ import {
   type CorruptedItem,
 } from "../utils/arg-validation.js";
 import { MCP_CALL_BUDGET_SEC, runShellCommandAsync, type ExecResult } from "../utils/exec-utils.js";
+import { hydrateErrorContext } from "../utils/error-hydrate.js";
 import { resolvePath } from "../utils/fs-utils.js";
 import {
   DEFAULT_INLINE_MAX_BYTES,
@@ -696,6 +697,7 @@ export async function runChecks(
           failPoolBytes,
         );
 
+        const failRendered: Array<{ entry: CompactFailEntry; body: string }> = [];
         for (let j = 0; j < failEntries.length; j++) {
           const entry = failEntries[j]!;
           if (entry.pass1Truncated) truncated = true;
@@ -719,6 +721,7 @@ export async function runChecks(
             pass1BodyBytes <= allowedBodyBytes
           ) {
             blocks[entry.index] = `${effectiveHeader}${entry.pass1Body}`;
+            failRendered.push({ entry, body: entry.pass1Body });
             continue;
           }
 
@@ -758,6 +761,52 @@ export async function runChecks(
           }
 
           blocks[entry.index] = `${effectiveHeader}${compactedBody}`;
+          failRendered.push({ entry, body: compactedBody });
+        }
+
+        // Inline error-context hydration: append ±2 lines for structured error sites ONLY
+        // when leftover budget >= 140 chars AND >= 140 UTF-8 bytes so real error output is
+        // never evicted and hydration never introduces truncation.
+        if (failRendered.length > 0) {
+          const preJoined = blocks.filter((b) => b.length > 0).join(separator);
+          const preAssembled = `${summaryHeader}${separator}${preJoined}`;
+          let remainingChars = targetMaxChars - preAssembled.length;
+          let remainingBytes =
+            targetMaxBytes - Buffer.byteLength(preAssembled, "utf8");
+          if (remainingChars >= 140 && remainingBytes >= 140) {
+            for (let k = 0; k < failRendered.length; k++) {
+              if (remainingChars < 140 || remainingBytes < 140) break;
+              const { entry, body } = failRendered[k]!;
+              const remainingFails = failRendered.length - k;
+              const charCap =
+                remainingFails > 1
+                  ? Math.min(
+                      remainingChars - 1,
+                      Math.max(360, Math.floor((remainingChars - 1) / remainingFails)),
+                    )
+                  : remainingChars - 1;
+              const byteCap =
+                remainingFails > 1
+                  ? Math.min(
+                      remainingBytes - 1,
+                      Math.max(360, Math.floor((remainingBytes - 1) / remainingFails)),
+                    )
+                  : remainingBytes - 1;
+              const hydrated = hydrateErrorContext(body, {
+                cwd: entry.spec.cwd || baseCwd,
+                maxExtraChars: charCap,
+                maxExtraBytes: byteCap,
+              });
+              if (!hydrated) continue;
+              const addChars = 1 + hydrated.length;
+              const addBytes = 1 + Buffer.byteLength(hydrated, "utf8");
+              if (addChars <= remainingChars && addBytes <= remainingBytes) {
+                blocks[entry.index] = `${blocks[entry.index]}\n${hydrated}`;
+                remainingChars -= addChars;
+                remainingBytes -= addBytes;
+              }
+            }
+          }
         }
       }
     }

@@ -59,11 +59,11 @@ export function formatCliUsage(): string {
     "  node <plugin>/dist/mcp-server.mjs --cli <command> [options] [args...]",
     "",
     "Commands (aliases):",
-    "  outline | quick_outline <file...> [--cwd <dir>] [--max-chars <N>]",
+    "  outline | quick_outline <file...> [--skeleton] [--cwd <dir>] [--max-chars <N>]",
     "  slice   | read_slices   <path:start-end,...> [--outline <file>] [--cwd <dir>]",
-    "  search  | batch_search  [--text <p>] [--regex <p>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
-    "                          [--pattern|--query <p>] [--type text|regex|glob|fuzzy|git]",
-    "                          [--path <dir>] [--file-type <t>] [--glob-filter <g>]",
+    "  search  | batch_search  [--text <p>] [--regex <p>] [--symbol <id>] [--related <file>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
+    "                          [--pattern|--query <p>] [--type text|regex|symbol|related|glob|fuzzy|git]",
+    "                          [--path <dir>] [--file-type <t>] [--glob-filter <g>] [--enclosing]",
     "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
     "                          [--context <0..10>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
     "                          (modifiers before a query scope only to that query; trailing modifiers apply to all)",
@@ -222,6 +222,7 @@ interface SearchQueryModifiers {
   maxResults?: number;
   caseSensitive?: boolean;
   multiline?: boolean;
+  enclosing?: boolean;
 }
 
 function applySearchModifiers(
@@ -251,6 +252,9 @@ function applySearchModifiers(
     ...(mods.multiline !== undefined && q.multiline === undefined
       ? { multiline: mods.multiline }
       : {}),
+    ...(mods.enclosing !== undefined && q.enclosing === undefined
+      ? { enclosing: mods.enclosing }
+      : {}),
   };
 }
 
@@ -260,6 +264,8 @@ const SEARCH_QUERY_TYPES = new Set<SearchQuery["type"]>([
   "glob",
   "fuzzy",
   "git",
+  "symbol",
+  "related",
 ]);
 
 const VALUE_LONG_FLAGS = new Set([
@@ -270,6 +276,8 @@ const VALUE_LONG_FLAGS = new Set([
   "--from-file",
   "--text",
   "--regex",
+  "--symbol",
+  "--related",
   "--glob",
   "--fuzzy",
   "--git",
@@ -285,6 +293,7 @@ const VALUE_LONG_FLAGS = new Set([
   "--context",
   "--max-results",
   "--outline",
+  "--mode",
   "--concurrency",
   "--timeout",
   "--verify",
@@ -294,8 +303,8 @@ const VALUE_LONG_FLAGS = new Set([
 
 const VALID_FLAGS_HINT: Record<CliCanonicalTool, string> = {
   batch_search:
-    "--cwd --text -t --regex -r --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --max-chars --json --file --from-file --stdin",
-  quick_outline: "--cwd --max-chars --json --file --from-file --stdin",
+    "--cwd --text -t --regex -r --symbol -s --related --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --enclosing --max-chars --json --file --from-file --stdin",
+  quick_outline: "--cwd --skeleton --mode --max-chars --json --file --from-file --stdin",
   read_slices: "--cwd --outline -o --max-chars --json --file --from-file --stdin",
   apply_edits:
     "--cwd --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --file --from-file --stdin",
@@ -316,6 +325,8 @@ interface ParsedCliOptions {
   implicitTypeQueryIndices: Set<number>;
   trailingSearchType?: SearchQuery["type"];
   trailingSearchMods: SearchQueryModifiers;
+  // outline flags
+  outlineMode?: "outline" | "skeleton";
   // slice flags
   outlineFiles: string[];
   // check flags
@@ -451,11 +462,19 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
         pushScopedQuery({ type: "git", pattern: consumeValue() }, true);
         continue;
       }
+      if (arg === "--symbol" || arg === "-s") {
+        pushScopedQuery({ type: "symbol", pattern: consumeValue() }, true);
+        continue;
+      }
+      if (arg === "--related") {
+        pushScopedQuery({ type: "related", pattern: consumeValue() }, true);
+        continue;
+      }
       if (arg === "--type") {
         const rawType = consumeValue().trim().toLowerCase();
         if (!SEARCH_QUERY_TYPES.has(rawType as SearchQuery["type"])) {
           throw new Error(
-            `Invalid --type: ${rawType} (expected text, regex, glob, fuzzy, or git)`,
+            `Invalid --type: ${rawType} (expected text, regex, symbol, related, glob, fuzzy, or git)`,
           );
         }
         pendingType = rawType as SearchQuery["type"];
@@ -508,6 +527,23 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
       }
       if (arg === "--multiline") {
         pendingMods.multiline = true;
+        continue;
+      }
+      if (arg === "--enclosing") {
+        pendingMods.enclosing = true;
+        continue;
+      }
+    } else if (tool === "quick_outline") {
+      if (arg === "--skeleton") {
+        opts.outlineMode = "skeleton";
+        continue;
+      }
+      if (arg === "--mode") {
+        const rawMode = consumeValue().trim().toLowerCase();
+        if (rawMode !== "outline" && rawMode !== "skeleton") {
+          throw new Error(`Invalid --mode: ${rawMode} (expected outline or skeleton)`);
+        }
+        opts.outlineMode = rawMode;
         continue;
       }
     } else if (tool === "read_slices") {
@@ -779,6 +815,7 @@ export async function runAgyFastCli(
       payload = {
         ...(jsonInput as unknown as QuickOutlineInput),
         cwd: effectiveCwd,
+        ...(opts.outlineMode !== undefined ? { mode: opts.outlineMode } : {}),
         ...(opts.maxChars !== undefined ? { maxChars: opts.maxChars } : {}),
       };
     } else {
@@ -791,6 +828,7 @@ export async function runAgyFastCli(
       payload = {
         cwd: effectiveCwd,
         paths: opts.positionals,
+        ...(opts.outlineMode !== undefined ? { mode: opts.outlineMode } : {}),
         ...(opts.maxChars !== undefined ? { maxChars: opts.maxChars } : {}),
       };
     }

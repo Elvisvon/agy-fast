@@ -30,8 +30,22 @@ import {
   sliceSafeChars,
 } from "../utils/output-filter.js";
 import { reserveSpill } from "../utils/spill.js";
+import {
+  buildEnclosingSection,
+  buildSymbolRegexPattern,
+  buildSymbolSection,
+  runRelatedQuery,
+} from "../utils/smart-search.js";
+import { extractSymbols } from "./read-slices.js";
 
-export type SearchQueryType = "text" | "regex" | "glob" | "fuzzy" | "git";
+export type SearchQueryType =
+  | "text"
+  | "regex"
+  | "glob"
+  | "fuzzy"
+  | "git"
+  | "symbol"
+  | "related";
 
 export interface SearchQuery {
   type: SearchQueryType;
@@ -40,12 +54,15 @@ export interface SearchQuery {
   glob?: string;
   fileType?: string;
   multiline?: boolean;
+  enclosing?: boolean;
   outputMode?: "content" | "files_with_matches" | "count";
   sortBy?: "path" | "mtime";
   caseSensitive?: boolean;
   contextLines?: number;
   maxResults?: number;
 }
+
+export type BatchSearchQuery = SearchQuery;
 
 export interface BatchSearchInput {
   cwd?: string;
@@ -2341,6 +2358,7 @@ function formatBudgetedContentSection(params: {
 interface ExecutedQuerySection {
   text: string;
   header: string;
+  customFit?: (charBudget: number, byteBudget: number) => string | null;
   contentResult?: {
     files: FileMatches[];
     totalMatches: number;
@@ -2370,6 +2388,14 @@ async function executeSingleQuery(
       throw new Error(
         withValidationExample(
           "multiline must be a boolean",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
+    if (query.enclosing !== undefined && typeof query.enclosing !== "boolean") {
+      throw new Error(
+        withValidationExample(
+          "enclosing must be a boolean",
           TOOL_VALIDATION_EXAMPLES.batch_search,
         ),
       );
@@ -2414,31 +2440,108 @@ async function executeSingleQuery(
       return { header, text: `${header}\n${out}` };
     }
 
-    if (query.type === "text" || query.type === "regex") {
-      let res;
+    const runContentSearch = async (q: SearchQuery, root: string) => {
       if (useRg) {
         try {
-          res = await runTextOrRegexWithRg(query, searchRoot, baseCwd, budget);
+          return await runTextOrRegexWithRg(q, root, baseCwd, budget);
         } catch (err) {
           // Only fallback on spawn error; surface regex errors directly
           if (err instanceof Error && err.message.startsWith("rg spawn error:")) {
-            res = await runTextOrRegexWithNode(query, searchRoot, baseCwd, budget);
-          } else {
-            throw err;
+            return await runTextOrRegexWithNode(q, root, baseCwd, budget);
           }
+          throw err;
         }
-      } else {
-        res = await runTextOrRegexWithNode(query, searchRoot, baseCwd, budget);
       }
+      return await runTextOrRegexWithNode(q, root, baseCwd, budget);
+    };
+
+    if (query.type === "related") {
+      const related = await runRelatedQuery({
+        header,
+        pattern: query.pattern,
+        baseCwd,
+        searchRoot: targetStat.isDirectory() ? searchRoot : baseCwd,
+        remainingMs: getRemainingMs(budget.callDeadline),
+        searchText: async (needle, root, maxResults) => {
+          const res = await runContentSearch(
+            { type: "text", pattern: needle, maxResults, contextLines: 0 },
+            root,
+          );
+          return res.files;
+        },
+      });
+      return { header, text: related.text, customFit: related.customFit };
+    }
+
+    if (query.type === "symbol" || query.type === "text" || query.type === "regex") {
+      const isSymbol = query.type === "symbol";
+      const symName = isSymbol ? query.pattern.trim() : "";
+      if (isSymbol && !symName) {
+        throw new Error(
+          withValidationExample(
+            "Symbol 'pattern' must be a non-empty identifier",
+            TOOL_VALIDATION_EXAMPLES.batch_search,
+          ),
+        );
+      }
+      const summaryMode =
+        query.outputMode === "count" || query.outputMode === "files_with_matches";
+      const requestedMax = clampInt(query.maxResults, 1, 200, 40);
+      const execQuery: SearchQuery = isSymbol
+        ? {
+            ...query,
+            type: "regex",
+            pattern: buildSymbolRegexPattern(symName),
+            multiline: false,
+            maxResults: summaryMode ? requestedMax : Math.max(requestedMax, 200),
+            contextLines: 0,
+          }
+        : query.enclosing && !summaryMode
+          ? { ...query, contextLines: 0 }
+          : query;
+      const res = await runContentSearch(execQuery, searchRoot);
       const budgetNote = res.budgetExceeded ? "; scan budget reached — narrow 'path' or 'glob'" : "";
-      if (query.outputMode === "count" || query.outputMode === "files_with_matches") {
+      if (summaryMode) {
         const body = res.files.map(({ file, count }) => query.outputMode === "count"
-          ? `${file}: ${count} ${query.multiline ? "matches" : "matching lines"}`
+          ? `${file}: ${count} ${!isSymbol && query.multiline ? "matches" : "matching lines"}`
           : file).join("\n") || (res.budgetExceeded ? "(no matches before scan budget reached — narrow 'path' or 'glob')" : "(no matches)");
         const footer = res.truncated && res.files.length > 0
           ? `\n... [truncated; showing ${res.files.length} files${budgetNote}]`
           : "";
         return { header, text: `${header}\n${body}${footer}` };
+      }
+      if (query.enclosing) {
+        const sec = await buildEnclosingSection({
+          header,
+          baseCwd,
+          files: res.files,
+          extractSymbols,
+          ...(isSymbol
+            ? {
+                symbolMode: {
+                  symbol: symName,
+                  caseSensitive: query.caseSensitive !== false,
+                  maxResults: requestedMax,
+                },
+              }
+            : {}),
+          scanTruncated: res.truncated,
+          budgetExceeded: res.budgetExceeded,
+        });
+        return { header, text: sec.text, customFit: sec.customFit };
+      }
+      if (isSymbol) {
+        const sec = buildSymbolSection({
+          header,
+          files: res.files,
+          symbol: symName,
+          caseSensitive: query.caseSensitive !== false,
+          maxResults: requestedMax,
+          scanTruncated: res.truncated,
+          budgetExceeded: res.budgetExceeded,
+          formatSnippet: formatLineSnippet,
+        });
+        return { header, text: sec.text, customFit: sec.customFit };
       }
       const formattedBody =
         res.files.length === 0 && res.budgetExceeded
@@ -2565,7 +2668,11 @@ export async function runBatchSearch(
   const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8_500);
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
   const needsTextSearch = queries.some(
-    (q) => q.type === "text" || q.type === "regex",
+    (q) =>
+      q.type === "text" ||
+      q.type === "regex" ||
+      q.type === "symbol" ||
+      q.type === "related",
   );
   const useRg =
     needsTextSearch && !options.forceNodeFallback && (await isRipgrepAvailable());
@@ -2642,10 +2749,13 @@ export async function runBatchSearch(
       finalSections = executed.map((ex, idx) => {
         const charBudget = charBudgets[idx] ?? 0;
         const byteBudget = byteBudgets[idx] ?? 0;
-        if (
-          !ex.contentResult ||
-          (rawCharLens[idx]! <= charBudget && rawByteLens[idx]! <= byteBudget)
-        ) {
+        if (rawCharLens[idx]! <= charBudget && rawByteLens[idx]! <= byteBudget) {
+          return ex.text;
+        }
+        if (ex.customFit) {
+          return ex.customFit(charBudget, byteBudget) ?? ex.text;
+        }
+        if (!ex.contentResult) {
           return ex.text;
         }
         const budgeted = formatBudgetedContentSection({

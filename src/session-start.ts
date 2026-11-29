@@ -47,13 +47,13 @@ const MAX_SNAPSHOT_BYTES = 1500;
 const LAZY_TOOL_SCHEMA_HINTS: readonly [string, string][] = [
   [
     "batch_search",
-    'batch_search{cwd?,queries:[{type:"text"|"regex"|"glob"|"fuzzy"|"git",pattern,path?,glob?,fileType?,multiline?,outputMode?,sortBy?,caseSensitive?,contextLines?,maxResults?}],maxChars?}',
+    'batch_search{cwd?,queries:[{type:"text"|"regex"|"symbol"|"related"|"glob"|"fuzzy"|"git",pattern,path?,glob?,fileType?,multiline?,outputMode?,sortBy?,caseSensitive?,contextLines?,maxResults?,enclosing?}],maxChars?}',
   ],
   [
     "apply_edits",
     "apply_edits{cwd?,edits:[{path,hunks?:[{target,replacement,startLine?,endLine?,replaceAll?}],create?,overwrite?}],dryRun?,bestEffort?,diff?,verify?,verifyTimeoutSec?,maxVerifyChars?}",
   ],
-  ["quick_outline", "quick_outline{cwd?,paths,maxChars?}"],
+  ["quick_outline", 'quick_outline{cwd?,paths,mode?:"outline"|"skeleton",maxChars?}'],
   ["read_slices", "read_slices{cwd?,outlines?,slices?,lineRanges?,maxChars?}"],
   [
     "run_checks",
