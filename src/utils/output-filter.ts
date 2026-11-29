@@ -800,6 +800,126 @@ function compactSingleOversizedErrorLine(
   return `${prefix}${sliceSafeChars(line, headChars)}${joiner}${sliceSafeCharsTail(line, tailChars)}`;
 }
 
+const ZERO_TESTS_RAN_PATTERN =
+  /\b(?:ran\s+0\s+tests?|collected\s+0\s+items?|no\s+tests?\s+(?:ran|found|executed)|0\s+tests?\s+ran|test\s+files?\s*:\s*0\b)\b|^ℹ\s+tests\s+0$/i;
+const POSITIVE_TESTS_PASSED_PATTERN =
+  /\b[1-9]\d*\s+(?:passed|passing|tests?\s+passed)\b|^ℹ\s+pass\s+[1-9]\d*$/i;
+const NONZERO_SKIPPED_PATTERN =
+  /\b([1-9]\d*)\s+(?:skipped|xfailed|todo)\b|^ℹ\s+(?:skipped|todo)\s+([1-9]\d*)$/i;
+const EXIT0_WARNING_LINE_PATTERN =
+  /(?:^|\s)(?:warning(?:\s+TS\d+|\s*\[[^\]]+\]|\s*:)|WARN(?:\s*:|\s*\[)|DeprecationWarning\s*:|Circular\s+dependency\b)/i;
+const ZERO_WARNINGS_LINE_PATTERN = /\b0\s+warnings?\b|\bno\s+warnings?\b/i;
+
+function extractExitZeroSignals(lines: string[], summaryText: string): string | null {
+  let zeroTestsDetected = false;
+  let positiveTestsPassed = false;
+  let hiddenSkippedCount = 0;
+  const warningLines: string[] = [];
+
+  for (const line of lines) {
+    if (POSITIVE_TESTS_PASSED_PATTERN.test(line)) {
+      positiveTestsPassed = true;
+    }
+    if (ZERO_TESTS_RAN_PATTERN.test(line)) {
+      zeroTestsDetected = true;
+    }
+    const skipMatch = NONZERO_SKIPPED_PATTERN.exec(line);
+    if (skipMatch) {
+      const n = Number.parseInt(skipMatch[1] || skipMatch[2] || "0", 10);
+      if (Number.isFinite(n) && n > hiddenSkippedCount) {
+        hiddenSkippedCount = n;
+      }
+    }
+    if (EXIT0_WARNING_LINE_PATTERN.test(line) && !ZERO_WARNINGS_LINE_PATTERN.test(line)) {
+      warningLines.push(line);
+    }
+  }
+
+  const notes: string[] = [];
+  if (zeroTestsDetected && !positiveTestsPassed) {
+    notes.push("WARNING: 0 tests ran!");
+  }
+  if (
+    hiddenSkippedCount > 0 &&
+    !/\b(?:skipped|xfailed|todo)\b/i.test(summaryText)
+  ) {
+    notes.push(`${hiddenSkippedCount} skipped`);
+  }
+  if (
+    warningLines.length > 0 &&
+    !/(?<![:\d])\b[1-9]\d*\s+warnings?\b/i.test(summaryText) &&
+    !(warningLines.length === 1 && EXIT0_WARNING_LINE_PATTERN.test(summaryText))
+  ) {
+    const sample = warningLines[0]!.length > 96
+      ? `${sliceSafeChars(warningLines[0]!, 93)}...`
+      : warningLines[0]!;
+    notes.push(
+      `${warningLines.length} warning${warningLines.length === 1 ? "" : "s"} (e.g. ${sample})`,
+    );
+  }
+  return notes.length > 0 ? notes.join("; ") : null;
+}
+
+const STRUCTURED_ERROR_PREFIX_PATTERN =
+  /^\s*(?:[^\s:()]+(?:[/\\][^\s:()]+)*)(?:\(\d+,\d+\)|:\d+(?::\d+)?)\s*(?:-|:\s*)\s*((?:error\s+[A-Z]+\d+|error|TS\d+|E\d{4}|ERR_[A-Z0-9_]+)\s*[:\-]?\s*.+)$/i;
+
+function deduplicateRepeatedFailureErrors(lines: string[]): string[] {
+  const sigByIndex = new Map<number, string>();
+  const counts = new Map<string, number>();
+
+  for (let i = 0; i < lines.length; i++) {
+    const m = STRUCTURED_ERROR_PREFIX_PATTERN.exec(lines[i]!);
+    if (!m?.[1]) continue;
+    const rawMsg = m[1].trim();
+    const sig = rawMsg
+      .replace(/['"`][^'"`]{1,80}['"`]/g, "'...'")
+      .slice(0, 120);
+    sigByIndex.set(i, sig);
+    counts.set(sig, (counts.get(sig) ?? 0) + 1);
+  }
+
+  let hasFlood = false;
+  for (const c of counts.values()) {
+    if (c >= 4) {
+      hasFlood = true;
+      break;
+    }
+  }
+  if (!hasFlood) return lines;
+
+  const seenPerSig = new Map<string, number>();
+  const suppressedCounts = new Map<string, number>();
+  const sampleLabel = new Map<string, string>();
+  const out: string[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const sig = sigByIndex.get(i);
+    if (!sig || (counts.get(sig) ?? 0) < 4) {
+      out.push(lines[i]!);
+      continue;
+    }
+    const seen = (seenPerSig.get(sig) ?? 0) + 1;
+    seenPerSig.set(sig, seen);
+    if (seen <= 2) {
+      out.push(lines[i]!);
+      if (seen === 1) {
+        const m = STRUCTURED_ERROR_PREFIX_PATTERN.exec(lines[i]!);
+        const label = (m?.[1] ?? sig).trim();
+        sampleLabel.set(sig, label.length > 72 ? `${sliceSafeChars(label, 69)}...` : label);
+      }
+    } else {
+      suppressedCounts.set(sig, (suppressedCounts.get(sig) ?? 0) + 1);
+      if (seen === counts.get(sig)) {
+        const sup = suppressedCounts.get(sig) ?? 0;
+        out.push(
+          `... [truncated: ${sup} lines omitted] (+${sup} similar: "${sampleLabel.get(sig) ?? sig}") ...`,
+        );
+      }
+    }
+  }
+  return out;
+}
+
 function compactLongFailureLines(lines: string[], maxChars: number): string {
   if (!Number.isFinite(maxChars) || maxChars <= 0) return "";
   const limit = Math.trunc(maxChars);
@@ -807,6 +927,13 @@ function compactLongFailureLines(lines: string[], maxChars: number): string {
 
   const fullText = lines.join("\n");
   if (fullText.length <= limit) return fullText;
+
+  const dedupedLines = deduplicateRepeatedFailureErrors(lines);
+  if (dedupedLines !== lines) {
+    const dedupedText = dedupedLines.join("\n");
+    if (dedupedText.length <= limit) return dedupedText;
+    lines = dedupedLines;
+  }
 
   // Tiny budget fallback: preserve the end of the failure output (surrogate-safe)
   if (limit < 80) {
@@ -1155,9 +1282,11 @@ export function prepareCompactCommandOutput(
         : lines.length <= 2
           ? lines
           : [lines[lines.length - 1]!];
+    const baseSummary = picked.join(" | ");
+    const signals = extractExitZeroSignals(lines, baseSummary);
     return {
       kind: "pass-summary",
-      bodyText: picked.join(" | "),
+      bodyText: signals ? `${baseSummary} [${signals}]` : baseSummary,
       collapsedLines: 0,
       rawLines,
       rawChars,

@@ -2011,11 +2011,11 @@ function formatBudgetedContentSection(params: {
     const bodyBytes = Math.max(0, byteBudget - headerCost.bytes - worstTruncNotice.bytes);
     const targetOmittedChars =
       totalFiles > 1
-        ? Math.max(minOmittedNotice.chars, Math.min(220, Math.floor(bodyChars * 0.25)))
+        ? Math.max(minOmittedNotice.chars, Math.min(720, Math.floor(bodyChars * 0.28)))
         : 0;
     const targetOmittedBytes =
       totalFiles > 1
-        ? Math.max(minOmittedNotice.bytes, Math.min(220, Math.floor(bodyBytes * 0.25)))
+        ? Math.max(minOmittedNotice.bytes, Math.min(720, Math.floor(bodyBytes * 0.28)))
         : 0;
 
     const tryAddFirstMatch = (
@@ -2270,9 +2270,21 @@ function formatBudgetedContentSection(params: {
     const remBytes = byteBudget - Buffer.byteLength(bodySoFar, "utf8") - truncCost.bytes;
     const unshown = states.slice(shownFiles);
 
+    const formatCompactLineNums = (st: BudgetedFileState): string => {
+      const nums = st.matchEntries.slice(0, 4).map((e) => `L${e.lineNumber}`);
+      const suffix = st.matchEntries.length > 4 ? ",..." : "";
+      return `${st.file} (${st.matchEntries.length})@${nums.join(",")}${suffix}`;
+    };
+    const allItemsWithLines = unshown.map(formatCompactLineNums);
+    const allLineWithLines = `\n... [more files: ${allItemsWithLines.join(", ")}]`;
     const allItems = unshown.map((st) => `${st.file} (${st.matchEntries.length})`);
     const allLine = `\n... [more files: ${allItems.join(", ")}]`;
     if (
+      allLineWithLines.length <= remChars &&
+      Buffer.byteLength(allLineWithLines, "utf8") <= remBytes
+    ) {
+      omittedFilesLine = allLineWithLines;
+    } else if (
       allLine.length <= remChars &&
       Buffer.byteLength(allLine, "utf8") <= remBytes
     ) {

@@ -1703,4 +1703,41 @@ describe("batch_search", () => {
       await fs.rm(tipDir, { recursive: true, force: true });
     }
   });
+
+  it("reserves expanded omitted-files tail index with compact @L line hints on truncated multi-file searches", async () => {
+    const idxDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-omitted-idx-"));
+    try {
+      for (let i = 0; i < 14; i++) {
+        const fname = `mod_${String(i).padStart(2, "0")}.ts`;
+        const body = [
+          `export const padA_${i} = "${"x".repeat(70)}";`,
+          `export const TARGET_HIT_${i}_A = "${"y".repeat(60)}";`,
+          `export const padB_${i} = "${"z".repeat(40)}";`,
+          `export const TARGET_HIT_${i}_B = "${"w".repeat(60)}";`,
+        ].join("\n") + "\n";
+        await fs.writeFile(path.join(idxDir, fname), body, "utf8");
+      }
+
+      const res = await runBatchSearch({
+        cwd: idxDir,
+        maxChars: 1300,
+        queries: [{ type: "text", pattern: "TARGET_HIT_", maxResults: 50 }],
+      });
+      assert.equal(res.isError, false);
+      assert.ok(res.text.length <= 1300);
+      assert.ok(Buffer.byteLength(res.text, "utf8") <= 8_800);
+      assert.match(res.text, /more files:/);
+      // Unshown files should include filename + match count (and compact @L2,L4 line hints when budget fits)
+      assert.match(res.text, /mod_\d+\.ts \(2\)(?:@L2,L4)?/);
+      // Tail reservation should surface several omitted files instead of only 1-2
+      const moreSection = res.text.split("more files:")[1] ?? "";
+      const listedOmitted = moreSection.match(/mod_\d+\.ts \(2\)/g) ?? [];
+      assert.ok(
+        listedOmitted.length >= 4,
+        `Expected >= 4 omitted files named in tail index, got ${listedOmitted.length}:\n${res.text}`,
+      );
+    } finally {
+      await fs.rm(idxDir, { recursive: true, force: true });
+    }
+  });
 });

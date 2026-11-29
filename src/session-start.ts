@@ -6,6 +6,7 @@ import {
   formatSessionStartCompatNotice,
   readSavedEditsFormat,
   resolveHostCompat,
+  type ResolvedHostCompat,
 } from "./utils/host-compat.js";
 import {
   buildWorkspaceSnapshot,
@@ -21,6 +22,7 @@ import {
   shouldTriggerBackgroundCheck,
   spawnBackgroundUpdateCheck,
   writeUpdateState,
+  type ToolLoadingMode,
 } from "./utils/updater-core.js";
 
 interface SessionStartPayload {
@@ -41,6 +43,95 @@ interface SessionStartPayload {
 
 const MAX_STDIN_BYTES = 256 * 1024;
 const MAX_SNAPSHOT_BYTES = 1500;
+
+const LAZY_TOOL_SCHEMA_HINTS: readonly [string, string][] = [
+  [
+    "batch_search",
+    'batch_search{cwd?,queries:[{type:"text"|"regex"|"glob"|"fuzzy"|"git",pattern,path?,glob?,fileType?,multiline?,outputMode?,sortBy?,caseSensitive?,contextLines?,maxResults?}],maxChars?}',
+  ],
+  [
+    "apply_edits",
+    "apply_edits{cwd?,edits:[{path,hunks?:[{target,replacement,startLine?,endLine?,replaceAll?}],create?,overwrite?}],dryRun?,bestEffort?,diff?,verify?,verifyTimeoutSec?,maxVerifyChars?}",
+  ],
+  ["quick_outline", "quick_outline{cwd?,paths,maxChars?}"],
+  ["read_slices", "read_slices{cwd?,outlines?,slices?,lineRanges?,maxChars?}"],
+  [
+    "run_checks",
+    "run_checks{cwd?,commands:[{name?,command,cwd?,timeoutSec?}],concurrency?,timeoutSec?,outputMode?,maxChars?}",
+  ],
+];
+
+interface InstalledMcpConfigInfo {
+  found: boolean;
+  hasEagerTools: boolean;
+  configuredTools: string[] | null;
+}
+
+async function inspectInstalledMcpConfig(
+  pluginDir: string,
+): Promise<InstalledMcpConfigInfo> {
+  try {
+    const raw = await fs.readFile(path.join(pluginDir, "mcp_config.json"), "utf8");
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const servers = parsed?.mcpServers as Record<string, unknown> | undefined;
+    const fast = servers?.fast as Record<string, unknown> | undefined;
+    if (!fast || typeof fast !== "object" || Array.isArray(fast)) {
+      return { found: false, hasEagerTools: true, configuredTools: null };
+    }
+    const toolsMap = fast.tools;
+    let hasEagerTools = false;
+    if (toolsMap && typeof toolsMap === "object" && !Array.isArray(toolsMap)) {
+      for (const val of Object.values(toolsMap as Record<string, unknown>)) {
+        if (
+          val &&
+          typeof val === "object" &&
+          (val as Record<string, unknown>).eager === true
+        ) {
+          hasEagerTools = true;
+          break;
+        }
+      }
+    }
+    let rawTools: string | null = null;
+    if (Array.isArray(fast.args)) {
+      for (let i = 0; i < fast.args.length; i++) {
+        const a = fast.args[i];
+        if (a === "--tools" && typeof fast.args[i + 1] === "string") {
+          rawTools = fast.args[i + 1] as string;
+          break;
+        }
+        if (typeof a === "string" && a.startsWith("--tools=")) {
+          rawTools = a.slice("--tools=".length);
+          break;
+        }
+      }
+    }
+    if (!rawTools && fast.env && typeof fast.env === "object" && !Array.isArray(fast.env)) {
+      const envTools = (fast.env as Record<string, unknown>).AGY_FAST_TOOLS;
+      if (typeof envTools === "string" && envTools.trim()) {
+        rawTools = envTools;
+      }
+    }
+    const configuredTools = rawTools
+      ? rawTools
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : null;
+    return { found: true, hasEagerTools, configuredTools };
+  } catch {
+    return { found: false, hasEagerTools: true, configuredTools: null };
+  }
+}
+
+function formatLazySchemasNotice(configuredTools: string[] | null): string | null {
+  const allowed = configuredTools && configuredTools.length > 0 ? new Set(configuredTools) : null;
+  const parts = LAZY_TOOL_SCHEMA_HINTS.filter(([name]) => !allowed || allowed.has(name)).map(
+    ([, hint]) => hint,
+  );
+  if (parts.length === 0) return null;
+  return `[agy-fast lazy schemas] ServerName="agy-fast_fast": ${parts.join("; ")}`;
+}
 
 async function readStdin(timeoutMs = 1500): Promise<string> {
   return new Promise<string>((resolve) => {
@@ -190,8 +281,10 @@ async function main(): Promise<void> {
     const ruleLimitNotice = formatRuleLimitNotice(oversizedRuleFiles);
 
     let updateNotice: string | null = null;
+    let resolvedToolLoading: ToolLoadingMode = "eager";
     try {
       const settings = await resolveUpdaterSettings();
+      resolvedToolLoading = settings.toolLoading;
       if (settings.mode !== "off") {
         const [currentVersion, state] = await Promise.all([
           readInstalledVersion(pluginDir),
@@ -225,9 +318,10 @@ async function main(): Promise<void> {
     }
 
     let compatNotice: string | null = null;
+    let hostCompat: ResolvedHostCompat | null = null;
     try {
       const configEditsFormat = await readSavedEditsFormat(process.env);
-      const hostCompat = resolveHostCompat({
+      hostCompat = resolveHostCompat({
         transcriptPath:
           typeof payload.transcriptPath === "string"
             ? payload.transcriptPath
@@ -254,9 +348,32 @@ async function main(): Promise<void> {
       // Never block SessionStart on host-compat inspection
     }
 
-    const trailingNotices = [ruleLimitNotice, compatNotice, updateNotice].filter(
-      (n): n is string => Boolean(n),
-    );
+    let lazySchemasNotice: string | null = null;
+    try {
+      const mcpInfo = await inspectInstalledMcpConfig(pluginDir);
+      const envToolLoading = process.env.AGY_FAST_TOOL_LOADING?.trim().toLowerCase();
+      const preEagerCliRule = hostCompat?.editsFormatSource === "compat-rule";
+      const isLazyActive =
+        envToolLoading === "lazy"
+          ? true
+          : envToolLoading === "eager"
+            ? preEagerCliRule
+            : resolvedToolLoading === "lazy" ||
+              (mcpInfo.found && !mcpInfo.hasEagerTools) ||
+              preEagerCliRule;
+      if (isLazyActive) {
+        lazySchemasNotice = formatLazySchemasNotice(mcpInfo.configuredTools);
+      }
+    } catch {
+      // Never block SessionStart on lazy schema inspection
+    }
+
+    const trailingNotices = [
+      ruleLimitNotice,
+      compatNotice,
+      lazySchemasNotice,
+      updateNotice,
+    ].filter((n): n is string => Boolean(n));
     let messageText = snapshot;
     if (trailingNotices.length > 0) {
       const suffix = trailingNotices.join("\n");

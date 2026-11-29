@@ -3,12 +3,13 @@
 
 
 // src/cli-runner.ts
-import { promises as fs6 } from "node:fs";
+import { promises as fs7 } from "node:fs";
 
 // src/tools/apply-edits.ts
 import { isUtf8 } from "node:buffer";
-import { promises as fs3 } from "node:fs";
-import path4 from "node:path";
+import { promises as fs4 } from "node:fs";
+import path5 from "node:path";
+import vm from "node:vm";
 
 // src/utils/arg-validation.ts
 function isPlainObject(value) {
@@ -114,10 +115,165 @@ function formatCorruptedArrayError(options) {
   ].join("\n");
 }
 
-// src/utils/exec-utils.ts
-import { spawn, spawnSync } from "node:child_process";
+// src/utils/checkpoints.ts
+import crypto from "node:crypto";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+var CHECKPOINT_MAX_BATCHES = 20;
+var CHECKPOINT_MAX_FILE_BYTES = 1024 * 1024;
+var CHECKPOINT_MAX_BATCH_BYTES = 4 * 1024 * 1024;
+var CHECKPOINT_FILENAME_RE = /^ckpt-\d+-[0-9a-f]+\.json$/;
+var DISABLED_VALUES = /* @__PURE__ */ new Set(["0", "off", "false", "no"]);
+function getEnvValue(env, key, platform = process.platform) {
+  const direct = env[key];
+  if (direct !== void 0) return direct;
+  if (platform === "win32") {
+    const lower = key.toLowerCase();
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toLowerCase() === lower) return v;
+    }
+  }
+  return void 0;
+}
+function isCheckpointsEnabled(env = process.env, platform = process.platform) {
+  const raw = getEnvValue(env, "AGY_FAST_CHECKPOINTS", platform)?.trim().toLowerCase();
+  if (!raw) return true;
+  return !DISABLED_VALUES.has(raw);
+}
+function getHomeDir(env = process.env, platform = process.platform) {
+  if (platform === "win32") {
+    const up = getEnvValue(env, "USERPROFILE", platform)?.trim();
+    if (up) return up;
+    const drive = getEnvValue(env, "HOMEDRIVE", platform);
+    const hp = getEnvValue(env, "HOMEPATH", platform);
+    const dh = drive && hp ? `${drive}${hp}`.trim() : "";
+    if (dh) return dh;
+  }
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim();
+  if (home) return home;
+  try {
+    return os.homedir()?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+function resolveCheckpointsDir(env = process.env, platform = process.platform) {
+  const customCache = getEnvValue(env, "AGY_FAST_CACHE_DIR", platform)?.trim();
+  if (customCache) {
+    if (/[\r\n\0]/.test(customCache)) return null;
+    return path.join(path.resolve(customCache), "checkpoints");
+  }
+  const home = getHomeDir(env, platform);
+  if (!home || /[\r\n\0]/.test(home)) return null;
+  return path.join(path.resolve(home), ".gemini", "cache", "agy-fast", "checkpoints");
+}
+function ensurePrivateDir(dirPath) {
+  try {
+    const st = fs.lstatSync(dirPath);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    return true;
+  } catch (err) {
+    const code = err?.code;
+    if (code !== "ENOENT") return false;
+    try {
+      fs.mkdirSync(dirPath, { recursive: true, mode: 448 });
+      const st = fs.lstatSync(dirPath);
+      if (!st.isDirectory() || st.isSymbolicLink()) return false;
+      if (process.platform !== "win32") {
+        try {
+          fs.chmodSync(dirPath, 448);
+        } catch {
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+function rotateCheckpoints(dir) {
+  try {
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() && CHECKPOINT_FILENAME_RE.test(e.name)).map((e) => {
+      const full = path.join(dir, e.name);
+      let mtimeMs = 0;
+      try {
+        mtimeMs = fs.lstatSync(full).mtimeMs;
+      } catch {
+      }
+      return { name: e.name, full, mtimeMs };
+    }).sort((a, b) => a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name));
+    const excess = entries.length - CHECKPOINT_MAX_BATCHES;
+    for (let i = 0; i < excess; i++) {
+      try {
+        fs.unlinkSync(entries[i].full);
+      } catch {
+      }
+    }
+  } catch {
+  }
+}
+function saveEditCheckpoint(params) {
+  const env = params.env ?? process.env;
+  if (!isCheckpointsEnabled(env) || params.plans.length === 0) return null;
+  const dir = resolveCheckpointsDir(env);
+  if (!dir || !ensurePrivateDir(dir)) return null;
+  let totalPayloadBytes = 0;
+  const files = [];
+  for (const p of params.plans) {
+    const beforeBuf = p.existed ? p.originalBuffer : null;
+    if (beforeBuf && beforeBuf.length > CHECKPOINT_MAX_FILE_BYTES) {
+      return null;
+    }
+    const afterBuf = Buffer.from(p.newContent, "utf8");
+    const entryBytes = (beforeBuf?.length ?? 0) + (p.diffText?.length ?? 0);
+    totalPayloadBytes += entryBytes;
+    if (totalPayloadBytes > CHECKPOINT_MAX_BATCH_BYTES) {
+      return null;
+    }
+    files.push({
+      absPath: p.absPath,
+      relPath: p.relPath,
+      existed: p.existed,
+      beforeBase64: beforeBuf ? beforeBuf.toString("base64") : null,
+      afterSha256: crypto.createHash("sha256").update(afterBuf).digest("hex"),
+      mode: p.originalMode,
+      ...p.diffText ? { diff: p.diffText } : {}
+    });
+  }
+  const now = Date.now();
+  const suffix = crypto.randomBytes(4).toString("hex");
+  const id = `ckpt-${now}-${suffix}`;
+  const checkpoint = {
+    version: 1,
+    id,
+    createdAt: new Date(now).toISOString(),
+    cwd: params.cwd,
+    files
+  };
+  const targetPath = path.join(dir, `${id}.json`);
+  const tmpPath = path.join(dir, `.tmp-${process.pid}-${suffix}.json`);
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(checkpoint, null, 2), {
+      encoding: "utf8",
+      mode: 384
+    });
+    fs.renameSync(tmpPath, targetPath);
+    rotateCheckpoints(dir);
+    return id;
+  } catch {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+    }
+    return null;
+  }
+}
+
+// src/utils/exec-utils.ts
+import { spawn, spawnSync } from "node:child_process";
+import os2 from "node:os";
+import path2 from "node:path";
 var DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
 var WINDOWS_CODEPAGE_LABELS = {
   866: "ibm866",
@@ -169,7 +325,7 @@ function getWindowsSystem32Binary(name) {
   const systemRoot = process.env.SystemRoot || process.env.WINDIR || "";
   if (systemRoot) {
     return {
-      bin: path.join(systemRoot, "System32", name),
+      bin: path2.join(systemRoot, "System32", name),
       cwd: systemRoot
     };
   }
@@ -937,7 +1093,7 @@ async function isRipgrepAvailable() {
   probe = (async () => {
     try {
       const res = await execBinaryAsync("rg", ["--version"], {
-        cwd: os.tmpdir(),
+        cwd: os2.tmpdir(),
         timeoutMs: 2e3,
         maxOutputBytes: 4096
       });
@@ -957,9 +1113,9 @@ async function isRipgrepAvailable() {
 }
 
 // src/utils/fs-utils.ts
-import { promises as fs } from "node:fs";
-import os2 from "node:os";
-import path2 from "node:path";
+import { promises as fs2 } from "node:fs";
+import os3 from "node:os";
+import path3 from "node:path";
 var DEFAULT_IGNORE_DIRS = /* @__PURE__ */ new Set([
   ".git",
   ".hg",
@@ -987,19 +1143,19 @@ var DEFAULT_IGNORE_DIRS = /* @__PURE__ */ new Set([
   "vendor"
 ]);
 function expandHome(inputPath) {
-  if (inputPath === "~") return os2.homedir();
+  if (inputPath === "~") return os3.homedir();
   if (inputPath.startsWith("~/") || inputPath.startsWith("~\\")) {
-    return path2.join(os2.homedir(), inputPath.slice(2));
+    return path3.join(os3.homedir(), inputPath.slice(2));
   }
   return inputPath;
 }
 function resolvePath(inputPath, baseDir) {
   const expanded = expandHome(inputPath.trim());
-  const root = baseDir ? path2.resolve(expandHome(baseDir)) : process.cwd();
-  return path2.resolve(root, expanded);
+  const root = baseDir ? path3.resolve(expandHome(baseDir)) : process.cwd();
+  return path3.resolve(root, expanded);
 }
 function toPosixPath(p) {
-  return p.split(path2.sep).join("/");
+  return p.split(path3.sep).join("/");
 }
 function isLikelyBinary(buf) {
   const limit = Math.min(buf.length, 8192);
@@ -1025,7 +1181,7 @@ function detectUtf16Bom(buf) {
   return null;
 }
 async function readTextFile(filePath, maxBytes = 10 * 1024 * 1024) {
-  const stat = await fs.stat(filePath);
+  const stat = await fs2.stat(filePath);
   if (!stat.isFile()) {
     throw new Error(`Not a regular file: ${filePath}`);
   }
@@ -1034,7 +1190,7 @@ async function readTextFile(filePath, maxBytes = 10 * 1024 * 1024) {
       `File exceeds maximum size (${stat.size} bytes > ${maxBytes} bytes): ${filePath}`
     );
   }
-  const buf = await fs.readFile(filePath);
+  const buf = await fs2.readFile(filePath);
   const utf16Bom = detectUtf16Bom(buf);
   if (utf16Bom) {
     throw new Error(
@@ -1264,7 +1420,7 @@ async function walkFiles(rootDir, options = {}) {
     }
     activeReaddirs++;
     try {
-      const entries = await fs.readdir(dir, { withFileTypes: true });
+      const entries = await fs2.readdir(dir, { withFileTypes: true });
       return { status: "scanned", entries };
     } catch {
       return { status: "error" };
@@ -1300,7 +1456,7 @@ async function walkFiles(rootDir, options = {}) {
       const relPosix = relDir ? `${relDir}/${name}` : name;
       if (entry.isDirectory()) {
         if (ignoreDirs.has(name)) continue;
-        subdirs.push({ abs: path2.join(dir, name), rel: relPosix });
+        subdirs.push({ abs: path3.join(dir, name), rel: relPosix });
       } else if (entry.isFile()) {
         if (fileFilter && !fileFilter(relPosix)) continue;
         localFiles.push(relPosix);
@@ -1983,12 +2139,112 @@ function compactSingleOversizedErrorLine(line, lineIdx, limit) {
   const tailChars = Math.max(1, contentAvail - headChars);
   return `${prefix}${sliceSafeChars(line, headChars)}${joiner}${sliceSafeCharsTail(line, tailChars)}`;
 }
+var ZERO_TESTS_RAN_PATTERN = /\b(?:ran\s+0\s+tests?|collected\s+0\s+items?|no\s+tests?\s+(?:ran|found|executed)|0\s+tests?\s+ran|test\s+files?\s*:\s*0\b)\b|^ℹ\s+tests\s+0$/i;
+var POSITIVE_TESTS_PASSED_PATTERN = /\b[1-9]\d*\s+(?:passed|passing|tests?\s+passed)\b|^ℹ\s+pass\s+[1-9]\d*$/i;
+var NONZERO_SKIPPED_PATTERN = /\b([1-9]\d*)\s+(?:skipped|xfailed|todo)\b|^ℹ\s+(?:skipped|todo)\s+([1-9]\d*)$/i;
+var EXIT0_WARNING_LINE_PATTERN = /(?:^|\s)(?:warning(?:\s+TS\d+|\s*\[[^\]]+\]|\s*:)|WARN(?:\s*:|\s*\[)|DeprecationWarning\s*:|Circular\s+dependency\b)/i;
+var ZERO_WARNINGS_LINE_PATTERN = /\b0\s+warnings?\b|\bno\s+warnings?\b/i;
+function extractExitZeroSignals(lines, summaryText) {
+  let zeroTestsDetected = false;
+  let positiveTestsPassed = false;
+  let hiddenSkippedCount = 0;
+  const warningLines = [];
+  for (const line of lines) {
+    if (POSITIVE_TESTS_PASSED_PATTERN.test(line)) {
+      positiveTestsPassed = true;
+    }
+    if (ZERO_TESTS_RAN_PATTERN.test(line)) {
+      zeroTestsDetected = true;
+    }
+    const skipMatch = NONZERO_SKIPPED_PATTERN.exec(line);
+    if (skipMatch) {
+      const n = Number.parseInt(skipMatch[1] || skipMatch[2] || "0", 10);
+      if (Number.isFinite(n) && n > hiddenSkippedCount) {
+        hiddenSkippedCount = n;
+      }
+    }
+    if (EXIT0_WARNING_LINE_PATTERN.test(line) && !ZERO_WARNINGS_LINE_PATTERN.test(line)) {
+      warningLines.push(line);
+    }
+  }
+  const notes = [];
+  if (zeroTestsDetected && !positiveTestsPassed) {
+    notes.push("WARNING: 0 tests ran!");
+  }
+  if (hiddenSkippedCount > 0 && !/\b(?:skipped|xfailed|todo)\b/i.test(summaryText)) {
+    notes.push(`${hiddenSkippedCount} skipped`);
+  }
+  if (warningLines.length > 0 && !/(?<![:\d])\b[1-9]\d*\s+warnings?\b/i.test(summaryText) && !(warningLines.length === 1 && EXIT0_WARNING_LINE_PATTERN.test(summaryText))) {
+    const sample = warningLines[0].length > 96 ? `${sliceSafeChars(warningLines[0], 93)}...` : warningLines[0];
+    notes.push(
+      `${warningLines.length} warning${warningLines.length === 1 ? "" : "s"} (e.g. ${sample})`
+    );
+  }
+  return notes.length > 0 ? notes.join("; ") : null;
+}
+var STRUCTURED_ERROR_PREFIX_PATTERN = /^\s*(?:[^\s:()]+(?:[/\\][^\s:()]+)*)(?:\(\d+,\d+\)|:\d+(?::\d+)?)\s*(?:-|:\s*)\s*((?:error\s+[A-Z]+\d+|error|TS\d+|E\d{4}|ERR_[A-Z0-9_]+)\s*[:\-]?\s*.+)$/i;
+function deduplicateRepeatedFailureErrors(lines) {
+  const sigByIndex = /* @__PURE__ */ new Map();
+  const counts = /* @__PURE__ */ new Map();
+  for (let i = 0; i < lines.length; i++) {
+    const m = STRUCTURED_ERROR_PREFIX_PATTERN.exec(lines[i]);
+    if (!m?.[1]) continue;
+    const rawMsg = m[1].trim();
+    const sig = rawMsg.replace(/['"`][^'"`]{1,80}['"`]/g, "'...'").slice(0, 120);
+    sigByIndex.set(i, sig);
+    counts.set(sig, (counts.get(sig) ?? 0) + 1);
+  }
+  let hasFlood = false;
+  for (const c of counts.values()) {
+    if (c >= 4) {
+      hasFlood = true;
+      break;
+    }
+  }
+  if (!hasFlood) return lines;
+  const seenPerSig = /* @__PURE__ */ new Map();
+  const suppressedCounts = /* @__PURE__ */ new Map();
+  const sampleLabel = /* @__PURE__ */ new Map();
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const sig = sigByIndex.get(i);
+    if (!sig || (counts.get(sig) ?? 0) < 4) {
+      out.push(lines[i]);
+      continue;
+    }
+    const seen = (seenPerSig.get(sig) ?? 0) + 1;
+    seenPerSig.set(sig, seen);
+    if (seen <= 2) {
+      out.push(lines[i]);
+      if (seen === 1) {
+        const m = STRUCTURED_ERROR_PREFIX_PATTERN.exec(lines[i]);
+        const label = (m?.[1] ?? sig).trim();
+        sampleLabel.set(sig, label.length > 72 ? `${sliceSafeChars(label, 69)}...` : label);
+      }
+    } else {
+      suppressedCounts.set(sig, (suppressedCounts.get(sig) ?? 0) + 1);
+      if (seen === counts.get(sig)) {
+        const sup = suppressedCounts.get(sig) ?? 0;
+        out.push(
+          `... [truncated: ${sup} lines omitted] (+${sup} similar: "${sampleLabel.get(sig) ?? sig}") ...`
+        );
+      }
+    }
+  }
+  return out;
+}
 function compactLongFailureLines(lines, maxChars) {
   if (!Number.isFinite(maxChars) || maxChars <= 0) return "";
   const limit = Math.trunc(maxChars);
   if (limit <= 0) return "";
   const fullText = lines.join("\n");
   if (fullText.length <= limit) return fullText;
+  const dedupedLines = deduplicateRepeatedFailureErrors(lines);
+  if (dedupedLines !== lines) {
+    const dedupedText = dedupedLines.join("\n");
+    if (dedupedText.length <= limit) return dedupedText;
+    lines = dedupedLines;
+  }
   if (limit < 80) {
     if (limit <= 3) return sliceSafeCharsTail(fullText, limit);
     return `...${sliceSafeCharsTail(fullText, limit - 3)}`;
@@ -2242,9 +2498,11 @@ ${tail}` : "TIMED OUT (no output)",
     const lines = combined.split("\n").map((l) => l.trim()).filter(Boolean);
     const summaryLines = lines.filter((l) => SUMMARY_LINE_PATTERN.test(l));
     const picked = summaryLines.length > 0 ? summaryLines.slice(-2) : lines.length <= 2 ? lines : [lines[lines.length - 1]];
+    const baseSummary = picked.join(" | ");
+    const signals = extractExitZeroSignals(lines, baseSummary);
     return {
       kind: "pass-summary",
-      bodyText: picked.join(" | "),
+      bodyText: signals ? `${baseSummary} [${signals}]` : baseSummary,
       collapsedLines: 0,
       rawLines,
       rawChars
@@ -2347,10 +2605,10 @@ function getTailLines(text, count) {
 }
 
 // src/utils/spill.ts
-import crypto from "node:crypto";
-import fs2 from "node:fs";
-import os3 from "node:os";
-import path3 from "node:path";
+import crypto2 from "node:crypto";
+import fs3 from "node:fs";
+import os4 from "node:os";
+import path4 from "node:path";
 var SPILL_MAX_FILE_BYTES = 2 * 1024 * 1024;
 var SPILL_MAX_FILES = 20;
 var SPILL_TTL_MS = 24 * 60 * 60 * 1e3;
@@ -2359,8 +2617,8 @@ var SPILL_DEFAULT_MIN_BODY_BYTES = 400;
 var SPILL_HARD_MIN_CONTENT_BYTES = 120;
 var SPILL_MAX_FOOTER_SHARE = 0.35;
 var SPILL_FILENAME_RE = /^spill-\d+-[a-z0-9_-]+-[0-9a-f]+\.txt$/;
-var DISABLED_VALUES = /* @__PURE__ */ new Set(["0", "off", "false", "no"]);
-function getEnvValue(env, key, platform = process.platform) {
+var DISABLED_VALUES2 = /* @__PURE__ */ new Set(["0", "off", "false", "no"]);
+function getEnvValue2(env, key, platform = process.platform) {
   const direct = env[key];
   if (direct !== void 0) return direct;
   if (platform === "win32") {
@@ -2372,26 +2630,26 @@ function getEnvValue(env, key, platform = process.platform) {
   return void 0;
 }
 function isSpillEnabled(env = process.env, platform = process.platform) {
-  const raw = getEnvValue(env, "AGY_FAST_SPILL", platform)?.trim().toLowerCase();
+  const raw = getEnvValue2(env, "AGY_FAST_SPILL", platform)?.trim().toLowerCase();
   if (!raw) return true;
-  return !DISABLED_VALUES.has(raw);
+  return !DISABLED_VALUES2.has(raw);
 }
 function getPrivateHomeDir(env = process.env, platform = process.platform) {
   if (platform === "win32") {
-    const userProfile = getEnvValue(env, "USERPROFILE", platform)?.trim();
+    const userProfile = getEnvValue2(env, "USERPROFILE", platform)?.trim();
     if (userProfile) return userProfile;
-    const drive = getEnvValue(env, "HOMEDRIVE", platform);
-    const homePath = getEnvValue(env, "HOMEPATH", platform);
+    const drive = getEnvValue2(env, "HOMEDRIVE", platform);
+    const homePath = getEnvValue2(env, "HOMEPATH", platform);
     const driveHome = drive && homePath ? `${drive}${homePath}`.trim() : "";
     if (driveHome) return driveHome;
-    const home = getEnvValue(env, "HOME", platform)?.trim();
+    const home = getEnvValue2(env, "HOME", platform)?.trim();
     if (home) return home;
   } else {
     const home = env.HOME?.trim() || env.USERPROFILE?.trim();
     if (home) return home;
   }
   try {
-    const fallback = os3.homedir()?.trim();
+    const fallback = os4.homedir()?.trim();
     return fallback || null;
   } catch {
     return null;
@@ -2401,28 +2659,28 @@ function hasUnsafeControlChars(p) {
   return p.includes("\n") || p.includes("\r") || p.includes("\0");
 }
 function resolveSpillPaths(env = process.env, platform = process.platform) {
-  const customCache = getEnvValue(env, "AGY_FAST_CACHE_DIR", platform)?.trim();
+  const customCache = getEnvValue2(env, "AGY_FAST_CACHE_DIR", platform)?.trim();
   if (customCache) {
     if (hasUnsafeControlChars(customCache)) return null;
-    const cacheDir2 = path3.resolve(customCache);
-    const spillDir2 = path3.join(cacheDir2, "spills");
+    const cacheDir2 = path4.resolve(customCache);
+    const spillDir2 = path4.join(cacheDir2, "spills");
     return { cacheDir: cacheDir2, spillDir: spillDir2, strictDirs: [cacheDir2, spillDir2] };
   }
-  const geminiHome = getEnvValue(env, "GEMINI_HOME", platform)?.trim();
+  const geminiHome = getEnvValue2(env, "GEMINI_HOME", platform)?.trim();
   if (geminiHome) {
     if (hasUnsafeControlChars(geminiHome)) return null;
-    const base2 = path3.resolve(geminiHome);
-    const cacheParent2 = path3.join(base2, "cache");
-    const cacheDir2 = path3.join(cacheParent2, "agy-fast");
-    const spillDir2 = path3.join(cacheDir2, "spills");
+    const base2 = path4.resolve(geminiHome);
+    const cacheParent2 = path4.join(base2, "cache");
+    const cacheDir2 = path4.join(cacheParent2, "agy-fast");
+    const spillDir2 = path4.join(cacheDir2, "spills");
     return { cacheDir: cacheDir2, spillDir: spillDir2, strictDirs: [base2, cacheParent2, cacheDir2, spillDir2] };
   }
   const home = getPrivateHomeDir(env, platform);
   if (!home || hasUnsafeControlChars(home)) return null;
-  const base = path3.join(path3.resolve(home), ".gemini");
-  const cacheParent = path3.join(base, "cache");
-  const cacheDir = path3.join(cacheParent, "agy-fast");
-  const spillDir = path3.join(cacheDir, "spills");
+  const base = path4.join(path4.resolve(home), ".gemini");
+  const cacheParent = path4.join(base, "cache");
+  const cacheDir = path4.join(cacheParent, "agy-fast");
+  const spillDir = path4.join(cacheDir, "spills");
   return { cacheDir, spillDir, strictDirs: [cacheParent, cacheDir, spillDir] };
 }
 function formatSpillByteSize(bytes) {
@@ -2470,7 +2728,7 @@ function isOwnedByCurrentUser(st, platform) {
 }
 function verifyRealDir(dirPath, platform, checkOwner) {
   try {
-    const st = fs2.lstatSync(dirPath);
+    const st = fs3.lstatSync(dirPath);
     if (st.isSymbolicLink() || !st.isDirectory()) return false;
     if (checkOwner && !isOwnedByCurrentUser(st, platform)) return false;
     return true;
@@ -2483,7 +2741,7 @@ function ensureSafeSpillDir(paths, platform) {
   const strictSet = new Set(strictDirs);
   for (const dir of strictDirs) {
     try {
-      const st = fs2.lstatSync(dir);
+      const st = fs3.lstatSync(dir);
       if (st.isSymbolicLink() || !st.isDirectory()) return null;
       if (!isOwnedByCurrentUser(st, platform)) return null;
     } catch (err) {
@@ -2495,13 +2753,13 @@ function ensureSafeSpillDir(paths, platform) {
   let cur = spillDir;
   while (true) {
     try {
-      const st = fs2.lstatSync(cur);
+      const st = fs3.lstatSync(cur);
       if (strictSet.has(cur)) {
         if (st.isSymbolicLink() || !st.isDirectory() || !isOwnedByCurrentUser(st, platform)) {
           return null;
         }
       } else {
-        const resolvedStat = fs2.statSync(cur);
+        const resolvedStat = fs3.statSync(cur);
         if (!resolvedStat.isDirectory()) return null;
       }
       break;
@@ -2509,7 +2767,7 @@ function ensureSafeSpillDir(paths, platform) {
       const code = err?.code;
       if (code !== "ENOENT") return null;
       missing.push(cur);
-      const parent = path3.dirname(cur);
+      const parent = path4.dirname(cur);
       if (parent === cur) return null;
       cur = parent;
     }
@@ -2517,7 +2775,7 @@ function ensureSafeSpillDir(paths, platform) {
   for (let i = missing.length - 1; i >= 0; i--) {
     const dir = missing[i];
     try {
-      fs2.mkdirSync(dir, { mode: 448 });
+      fs3.mkdirSync(dir, { mode: 448 });
     } catch (err) {
       const code = err?.code;
       if (code !== "EEXIST") return null;
@@ -2525,7 +2783,7 @@ function ensureSafeSpillDir(paths, platform) {
     if (!verifyRealDir(dir, platform, true)) return null;
     if (platform !== "win32") {
       try {
-        fs2.chmodSync(dir, 448);
+        fs3.chmodSync(dir, 448);
       } catch {
         return null;
       }
@@ -2536,15 +2794,15 @@ function ensureSafeSpillDir(paths, platform) {
   }
   if (platform !== "win32") {
     try {
-      fs2.chmodSync(spillDir, 448);
+      fs3.chmodSync(spillDir, 448);
     } catch {
       return null;
     }
   }
   try {
-    const realCache = fs2.realpathSync(cacheDir);
-    const realSpill = fs2.realpathSync(spillDir);
-    if (path3.dirname(realSpill) !== realCache || path3.basename(realSpill) !== "spills") {
+    const realCache = fs3.realpathSync(cacheDir);
+    const realSpill = fs3.realpathSync(spillDir);
+    if (path4.dirname(realSpill) !== realCache || path4.basename(realSpill) !== "spills") {
       return null;
     }
     if (!verifyRealDir(realSpill, platform, true)) return null;
@@ -2555,22 +2813,22 @@ function ensureSafeSpillDir(paths, platform) {
 }
 function rotateSpillFiles(spillDir, keepFileName, nowMs = Date.now(), maxFiles = SPILL_MAX_FILES, ttlMs = SPILL_TTL_MS) {
   try {
-    const names = fs2.readdirSync(spillDir);
+    const names = fs3.readdirSync(spillDir);
     const cutoffMs = nowMs - ttlMs;
     const survivors = [];
     for (const name of names) {
       if (!SPILL_FILENAME_RE.test(name)) continue;
-      const fullPath = path3.join(spillDir, name);
+      const fullPath = path4.join(spillDir, name);
       let st;
       try {
-        st = fs2.lstatSync(fullPath);
+        st = fs3.lstatSync(fullPath);
       } catch {
         continue;
       }
       if (st.isSymbolicLink() || !st.isFile()) continue;
       if (name !== keepFileName && st.mtimeMs < cutoffMs) {
         try {
-          fs2.unlinkSync(fullPath);
+          fs3.unlinkSync(fullPath);
         } catch {
         }
         continue;
@@ -2589,7 +2847,7 @@ function rotateSpillFiles(spillDir, keepFileName, nowMs = Date.now(), maxFiles =
       const target = survivors[i];
       if (target.name === keepFileName) continue;
       try {
-        fs2.unlinkSync(target.fullPath);
+        fs3.unlinkSync(target.fullPath);
       } catch {
       }
     }
@@ -2602,29 +2860,29 @@ function buildSpillFileName(tool, timestampMs, randomHex) {
 }
 function writeExclusiveSpillFile(realSpillDir, tool, timestampMs, initialRandomHex, payload, platform) {
   for (let attempt = 0; attempt < 3; attempt++) {
-    const randHex = attempt === 0 ? initialRandomHex : crypto.randomBytes(6).toString("hex");
+    const randHex = attempt === 0 ? initialRandomHex : crypto2.randomBytes(6).toString("hex");
     const fileName = buildSpillFileName(tool, timestampMs, randHex);
-    const realTarget = path3.join(realSpillDir, fileName);
+    const realTarget = path4.join(realSpillDir, fileName);
     let fd;
     try {
-      fd = fs2.openSync(realTarget, "wx", 384);
-      fs2.writeFileSync(fd, payload, "utf8");
+      fd = fs3.openSync(realTarget, "wx", 384);
+      fs3.writeFileSync(fd, payload, "utf8");
       if (platform !== "win32") {
-        fs2.fchmodSync(fd, 384);
+        fs3.fchmodSync(fd, 384);
       }
-      fs2.closeSync(fd);
+      fs3.closeSync(fd);
       fd = void 0;
       return fileName;
     } catch (err) {
       const code = err?.code;
       if (fd !== void 0) {
         try {
-          fs2.closeSync(fd);
+          fs3.closeSync(fd);
         } catch {
         }
         fd = void 0;
         try {
-          fs2.unlinkSync(realTarget);
+          fs3.unlinkSync(realTarget);
         } catch {
         }
       }
@@ -2633,7 +2891,7 @@ function writeExclusiveSpillFile(realSpillDir, tool, timestampMs, initialRandomH
     } finally {
       if (fd !== void 0) {
         try {
-          fs2.closeSync(fd);
+          fs3.closeSync(fd);
         } catch {
         }
       }
@@ -2649,9 +2907,9 @@ function reserveSpill(options) {
   if (!paths) return null;
   const capped = capSpillContent(options.rawContent, SPILL_MAX_FILE_BYTES);
   const nowMs = options.nowMs !== void 0 && Number.isFinite(options.nowMs) ? Math.max(0, Math.trunc(options.nowMs)) : Date.now();
-  const initialRandomHex = crypto.randomBytes(6).toString("hex");
+  const initialRandomHex = crypto2.randomBytes(6).toString("hex");
   const candidateName = buildSpillFileName(options.tool, nowMs, initialRandomHex);
-  const candidatePath = path3.join(paths.spillDir, candidateName);
+  const candidatePath = path4.join(paths.spillDir, candidateName);
   const candidateFooter = formatSpillFooter(candidatePath, capped.bytes);
   const footerChars = candidateFooter.length;
   const footerBytes = Buffer.byteLength(candidateFooter, "utf8");
@@ -2687,7 +2945,7 @@ function reserveSpill(options) {
         );
         if (!writtenName) return null;
         rotateSpillFiles(realSpillDir, writtenName, nowMs);
-        return formatSpillFooter(path3.join(paths.spillDir, writtenName), capped.bytes);
+        return formatSpillFooter(path4.join(paths.spillDir, writtenName), capped.bytes);
       } catch {
         return null;
       }
@@ -2696,6 +2954,131 @@ function reserveSpill(options) {
 }
 
 // src/tools/apply-edits.ts
+var ESM_SYNTAX_HINT_RE = /^\s*(?:import\s+(?:[\w*{'"`]|type\s)|export\s+(?:default|const|let|var|function|async|class|type|interface|\{|\*))/m;
+function checkWrittenSyntax(relPath, content) {
+  const ext = path5.extname(relPath).toLowerCase();
+  if (ext === ".json") {
+    try {
+      JSON.parse(content.startsWith("\uFEFF") ? content.slice(1) : content);
+      return null;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return msg.split(/\r?\n/)[0]?.slice(0, 120) || "Invalid JSON";
+    }
+  }
+  if (ext === ".cjs" || ext === ".js" && !ESM_SYNTAX_HINT_RE.test(content)) {
+    try {
+      const stripped = content.replace(/^\uFEFF/, "").replace(/^#![^\n]*\n/, "\n");
+      new vm.Script(stripped, { filename: relPath });
+      return null;
+    } catch (err) {
+      if (err instanceof SyntaxError) {
+        const msg = err.message.split(/\r?\n/)[0]?.slice(0, 120);
+        return msg || "SyntaxError";
+      }
+      return null;
+    }
+  }
+  return null;
+}
+function findUniqueWhitespaceNormalizedMatch(normalizedContent, lineStarts, normTarget, normReplacement, windowStart, windowEnd) {
+  const targetLines = normTarget.split("\n");
+  const nonEmptyTargetCount = targetLines.filter((l) => l.trim().length > 0).length;
+  if (targetLines.length < 2 || nonEmptyTargetCount < 2) return null;
+  const contentLines = normalizedContent.split("\n");
+  const startLineIdx = Math.max(0, offsetToLine(lineStarts, windowStart) - 1);
+  const endLineIdx = Math.min(
+    contentLines.length - 1,
+    offsetToLine(lineStarts, Math.max(windowStart, windowEnd - 1)) - 1
+  );
+  const maxStartIdx = endLineIdx - targetLines.length + 1;
+  if (maxStartIdx < startLineIdx) return null;
+  const targetTrimEnd = targetLines.map((l) => l.trimEnd());
+  const targetTrimmed = targetLines.map((l) => l.trim());
+  const targetLeadings = targetLines.map((l) => /^([ \t]*)/.exec(l)?.[1] ?? "");
+  let matchFound = null;
+  for (let i = startLineIdx; i <= maxStartIdx; i++) {
+    let trailingMatch = true;
+    for (let k = 0; k < targetLines.length; k++) {
+      if ((contentLines[i + k] ?? "").trimEnd() !== targetTrimEnd[k]) {
+        trailingMatch = false;
+        break;
+      }
+    }
+    if (trailingMatch) {
+      if (matchFound) return null;
+      matchFound = { startIdx: i, kind: "trailing-ws", indentPrefixAdd: "", indentPrefixStrip: "" };
+      continue;
+    }
+    let indentMatch = true;
+    let deltaInitialized = false;
+    let addPrefix = "";
+    let stripPrefix = "";
+    for (let k = 0; k < targetLines.length; k++) {
+      const fLine = contentLines[i + k] ?? "";
+      const fTrim = fLine.trim();
+      const tTrim = targetTrimmed[k];
+      if (fTrim !== tTrim) {
+        indentMatch = false;
+        break;
+      }
+      if (tTrim.length === 0) continue;
+      const fLead = /^([ \t]*)/.exec(fLine)?.[1] ?? "";
+      const tLead = targetLeadings[k];
+      let curAdd = "";
+      let curStrip = "";
+      if (fLead.startsWith(tLead)) {
+        curAdd = fLead.slice(tLead.length);
+      } else if (tLead.startsWith(fLead)) {
+        curStrip = tLead.slice(fLead.length);
+      } else {
+        indentMatch = false;
+        break;
+      }
+      if (!deltaInitialized) {
+        addPrefix = curAdd;
+        stripPrefix = curStrip;
+        deltaInitialized = true;
+      } else if (curAdd !== addPrefix || curStrip !== stripPrefix) {
+        indentMatch = false;
+        break;
+      }
+    }
+    if (indentMatch && deltaInitialized && (addPrefix.length > 0 || stripPrefix.length > 0)) {
+      if (matchFound) return null;
+      matchFound = {
+        startIdx: i,
+        kind: "indent",
+        indentPrefixAdd: addPrefix,
+        indentPrefixStrip: stripPrefix
+      };
+    }
+  }
+  if (!matchFound) return null;
+  const startOffset = lineStarts[matchFound.startIdx] ?? 0;
+  const endLinePos = matchFound.startIdx + targetLines.length - 1;
+  const endLineStart = lineStarts[endLinePos] ?? normalizedContent.length;
+  const endOffset = endLineStart + (contentLines[endLinePos]?.length ?? 0);
+  let adjustedReplacement = normReplacement;
+  if (matchFound.kind === "indent") {
+    adjustedReplacement = normReplacement.split("\n").map((line) => {
+      if (line.trim().length === 0) return line;
+      if (matchFound.indentPrefixAdd) {
+        return `${matchFound.indentPrefixAdd}${line}`;
+      }
+      if (matchFound.indentPrefixStrip && line.startsWith(matchFound.indentPrefixStrip)) {
+        return line.slice(matchFound.indentPrefixStrip.length);
+      }
+      return line;
+    }).join("\n");
+  }
+  return {
+    start: startOffset,
+    end: endOffset,
+    adjustedReplacement,
+    kind: matchFound.kind
+  };
+}
 function computeLineStarts(text) {
   const starts = [0];
   for (let i = 0; i < text.length; i++) {
@@ -2943,6 +3326,33 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
       pos = found + Math.max(1, normTarget.length);
     }
     if (foundOffsets.length === 0) {
+      if (!hunk.replaceAll) {
+        const wsRecovery = findUniqueWhitespaceNormalizedMatch(
+          normalizedContent,
+          lineStarts,
+          normTarget,
+          normReplacement,
+          windowStart,
+          windowEnd
+        );
+        if (wsRecovery) {
+          const toLabel = formatMatchLineRange(
+            lineStarts,
+            wsRecovery.start,
+            wsRecovery.end - wsRecovery.start
+          );
+          shiftedHunks.push(
+            wsRecovery.kind === "indent" ? `auto-indented ${toLabel}` : `auto-ws ${toLabel}`
+          );
+          spans.push({
+            start: wsRecovery.start,
+            end: wsRecovery.end,
+            replacement: wsRecovery.adjustedReplacement,
+            hunkIndex: idx
+          });
+          continue;
+        }
+      }
       const hasRange = hunk.startLine !== void 0 || hunk.endLine !== void 0;
       const rangeNote = hasRange ? ` within lines ${hunk.startLine ?? 1}-${hunk.endLine ?? lineStarts.length}` : "";
       let hint = " Re-read the file and copy the exact current target, including whitespace, or correct 'path'.";
@@ -3145,7 +3555,7 @@ function countLines(text) {
 }
 var OVERWRITE_HEADER_PEEK_BYTES = 8192;
 async function readFileHeaderBytes(filePath, maxBytes = OVERWRITE_HEADER_PEEK_BYTES) {
-  const fh = await fs3.open(filePath, "r");
+  const fh = await fs4.open(filePath, "r");
   try {
     const buf = Buffer.allocUnsafe(maxBytes);
     const { bytesRead } = await fh.read(buf, 0, maxBytes, 0);
@@ -3172,7 +3582,7 @@ async function readOverwriteOriginal(writeTargetPath, size, relPath) {
       return { ok: false, error: nonTextErr2 };
     }
   }
-  const buffer = await fs3.readFile(writeTargetPath);
+  const buffer = await fs4.readFile(writeTargetPath);
   const nonTextErr = classifyNonTextOverwriteBuffer(buffer, relPath);
   if (nonTextErr) {
     return { ok: false, error: nonTextErr };
@@ -3194,7 +3604,7 @@ function isGitInternalPath(filePath, platform = process.platform) {
   return false;
 }
 function isPathWithinDir(targetPath, baseDir, platform = process.platform) {
-  const pathMod = platform === "win32" ? path4.win32 : path4.posix;
+  const pathMod = platform === "win32" ? path5.win32 : path5.posix;
   const normBase = platform === "win32" ? pathMod.resolve(baseDir).toLowerCase() : pathMod.resolve(baseDir);
   const normTarget = platform === "win32" ? pathMod.resolve(targetPath).toLowerCase() : pathMod.resolve(targetPath);
   const rel = pathMod.relative(normBase, normTarget);
@@ -3220,20 +3630,20 @@ function isOutsideCwdWriteAllowed(env = process.env) {
 }
 async function canonicalizeTargetPath(absPath) {
   try {
-    return await fs3.realpath(absPath);
+    return await fs4.realpath(absPath);
   } catch {
     const trailingSegments = [];
     let current = absPath;
     while (true) {
-      const parent = path4.dirname(current);
+      const parent = path5.dirname(current);
       if (parent === current) {
         return absPath;
       }
-      trailingSegments.push(path4.basename(current));
+      trailingSegments.push(path5.basename(current));
       current = parent;
       try {
-        const realAncestor = await fs3.realpath(current);
-        return path4.join(realAncestor, ...trailingSegments.reverse());
+        const realAncestor = await fs4.realpath(current);
+        return path5.join(realAncestor, ...trailingSegments.reverse());
       } catch {
       }
     }
@@ -3241,17 +3651,17 @@ async function canonicalizeTargetPath(absPath) {
 }
 async function findMissingAncestorDirs(dir) {
   const missing = [];
-  let current = path4.resolve(dir);
+  let current = path5.resolve(dir);
   while (true) {
     try {
-      await fs3.lstat(current);
+      await fs4.lstat(current);
       break;
     } catch (err) {
       if (err?.code !== "ENOENT") {
         break;
       }
       missing.push(current);
-      const parent = path4.dirname(current);
+      const parent = path5.dirname(current);
       if (parent === current) break;
       current = parent;
     }
@@ -3266,7 +3676,7 @@ async function commitPlannedWrites(plans) {
     for (const plan of plans) {
       if (plan.isNoOp) continue;
       const target = plan.writeTargetPath;
-      const dir = path4.dirname(target);
+      const dir = path5.dirname(target);
       const missingDirs = await findMissingAncestorDirs(dir);
       for (let i = missingDirs.length - 1; i >= 0; i--) {
         const d = missingDirs[i];
@@ -3275,42 +3685,42 @@ async function commitPlannedWrites(plans) {
           createdDirs.push(d);
         }
       }
-      await fs3.mkdir(dir, { recursive: true });
-      const tmpPath = path4.join(
+      await fs4.mkdir(dir, { recursive: true });
+      const tmpPath = path5.join(
         dir,
         `.agy-tmp-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
       );
       try {
-        await fs3.writeFile(tmpPath, plan.newContent, "utf8");
+        await fs4.writeFile(tmpPath, plan.newContent, "utf8");
         if (plan.originalMode !== null && process.platform !== "win32") {
-          await fs3.chmod(tmpPath, plan.originalMode);
+          await fs4.chmod(tmpPath, plan.originalMode);
         }
       } catch (tmpErr) {
         try {
-          await fs3.unlink(tmpPath);
+          await fs4.unlink(tmpPath);
         } catch {
         }
         throw tmpErr;
       }
       try {
-        await fs3.rename(tmpPath, target);
+        await fs4.rename(tmpPath, target);
         written.push(plan);
       } catch (renameErr) {
         try {
-          await fs3.unlink(tmpPath);
+          await fs4.unlink(tmpPath);
         } catch {
         }
         written.push(plan);
         if (plan.originalSymlinkTarget) {
           try {
-            await fs3.unlink(target);
+            await fs4.unlink(target);
           } catch {
           }
         }
-        await fs3.writeFile(target, plan.newContent, "utf8");
+        await fs4.writeFile(target, plan.newContent, "utf8");
         if (plan.originalMode !== null && process.platform !== "win32") {
           try {
-            await fs3.chmod(target, plan.originalMode);
+            await fs4.chmod(target, plan.originalMode);
           } catch {
           }
         }
@@ -3323,23 +3733,23 @@ async function commitPlannedWrites(plans) {
       const target = item.writeTargetPath;
       try {
         if (item.originalSymlinkTarget) {
-          await fs3.unlink(target).catch(() => {
+          await fs4.unlink(target).catch(() => {
           });
-          await fs3.symlink(item.originalSymlinkTarget, target);
+          await fs4.symlink(item.originalSymlinkTarget, target);
         } else if (item.existed && item.originalBuffer !== null) {
-          await fs3.writeFile(target, item.originalBuffer);
+          await fs4.writeFile(target, item.originalBuffer);
           if (item.originalMode !== null && process.platform !== "win32") {
-            await fs3.chmod(target, item.originalMode);
+            await fs4.chmod(target, item.originalMode);
           }
         } else if (!item.existed) {
-          await fs3.unlink(target);
+          await fs4.unlink(target);
         }
       } catch {
       }
     }
     for (let i = createdDirs.length - 1; i >= 0; i--) {
       try {
-        await fs3.rmdir(createdDirs[i]);
+        await fs4.rmdir(createdDirs[i]);
       } catch {
       }
     }
@@ -3481,7 +3891,7 @@ ${summaryLines.join("\n")}`;
 }
 function formatBestEffortPartialResult(params) {
   const { partialHeader, errors, summaryLines, noOpCount, dryRun, verifySkipped, maxBytes } = params;
-  const failedHeading = dryRun ? "Failed (correct these files and retry the full dry run):" : "Failed (retry all intended edits for these failed files; skip applied files):";
+  const failedHeading = dryRun ? "Failed (correct these files and retry the full dry run):" : "[ACTION REQUIRED] Failed (retry all intended edits for these failed files; skip applied files):";
   const failedFull = `${failedHeading}
 - ${errors.join("\n- ")}`;
   const appliedFull = `Applied:
@@ -4065,7 +4475,7 @@ async function runApplyEdits(input) {
       };
     }
     try {
-      const st = await fs3.stat(resolvedVerifyCwd);
+      const st = await fs4.stat(resolvedVerifyCwd);
       if (!st.isDirectory()) {
         return {
           text: `Validation failed (0 files modified):
@@ -4096,7 +4506,7 @@ async function runApplyEdits(input) {
     }
     const absPath = resolvePath(entry.path, baseCwd);
     const writeTargetPath = await canonicalizeTargetPath(absPath);
-    const relPath = toPosixPath(path4.relative(baseCwd, absPath)) || path4.basename(absPath);
+    const relPath = toPosixPath(path5.relative(baseCwd, absPath)) || path5.basename(absPath);
     if (entry.hunkAliasErrors && entry.hunkAliasErrors.length > 0) {
       for (const err of entry.hunkAliasErrors) {
         errors.push(`${relPath} hunk #${err.hunkIndex + 1}: ${err.message}`);
@@ -4163,10 +4573,10 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       let originalMode = null;
       let originalSymlinkTarget = null;
       try {
-        const lst = await fs3.lstat(item.writeTargetPath);
+        const lst = await fs4.lstat(item.writeTargetPath);
         if (lst.isSymbolicLink()) {
           try {
-            const st = await fs3.stat(item.writeTargetPath);
+            const st = await fs4.stat(item.writeTargetPath);
             if (st.isDirectory()) {
               errors.push(`${item.relPath}: target path is a directory`);
               continue;
@@ -4198,7 +4608,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
                 );
                 continue;
               }
-              originalSymlinkTarget = await fs3.readlink(item.writeTargetPath);
+              originalSymlinkTarget = await fs4.readlink(item.writeTargetPath);
             } else {
               errors.push(
                 `${item.relPath}: ${statErr instanceof Error ? statErr.message : String(statErr)}`
@@ -4207,7 +4617,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
             }
           }
         } else {
-          const st = await fs3.stat(item.writeTargetPath);
+          const st = await fs4.stat(item.writeTargetPath);
           if (st.isDirectory()) {
             errors.push(`${item.relPath}: target path is a directory`);
             continue;
@@ -4354,6 +4764,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       isError: true
     };
   }
+  let checkpointId = null;
   if (!input.dryRun) {
     try {
       await commitPlannedWrites(plans);
@@ -4363,6 +4774,31 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
         isError: true
       };
     }
+    const mutatedPlans = plans.filter((p) => !p.isNoOp);
+    if (mutatedPlans.length > 0) {
+      checkpointId = saveEditCheckpoint({
+        cwd: baseCwd,
+        plans: mutatedPlans.map((p) => ({
+          absPath: p.writeTargetPath,
+          relPath: p.relPath,
+          existed: p.existed,
+          originalBuffer: p.originalBuffer,
+          newContent: p.newContent,
+          originalMode: p.originalMode,
+          diffText: p.diffText ?? (buildCompactDiffForCreate(
+            p.relPath,
+            p.originalBuffer,
+            p.newContent.replace(/\r\n/g, "\n"),
+            p.existed
+          ) || void 0)
+        }))
+      });
+    }
+  }
+  for (const p of plans) {
+    if (!p.isNoOp) {
+      p.syntaxWarning = checkWrittenSyntax(p.relPath, p.newContent);
+    }
   }
   const summaryLines = plans.map((p) => {
     if (p.isNoOp) {
@@ -4370,9 +4806,11 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
     }
     const deltaStr = p.lineDelta >= 0 ? `+${p.lineDelta}` : `${p.lineDelta}`;
     const shiftedNote = p.shiftedHunks && p.shiftedHunks.length > 0 ? `; auto-shifted ${p.shiftedHunks.join(", ")}` : "";
+    const syntaxNote = p.syntaxWarning ? `; [syntax warning: ${p.syntaxWarning}]` : "";
     const action = p.created ? "created" : `updated (${p.hunkCount} match${p.hunkCount === 1 ? "" : "es"}${shiftedNote})`;
-    return `- ${p.relPath}: ${action}, lines ${deltaStr}`;
+    return `- ${p.relPath}: ${action}, lines ${deltaStr}${syntaxNote}`;
   });
+  void checkpointId;
   const noOpCount = plans.filter((p) => p.isNoOp).length;
   const writtenCount = plans.length - noOpCount;
   if (bestEffort && errors.length > 0) {
@@ -4561,8 +4999,8 @@ ${packedDiff}`,
 }
 
 // src/tools/batch-search.ts
-import { promises as fs4 } from "node:fs";
-import path5 from "node:path";
+import { promises as fs5 } from "node:fs";
+import path6 from "node:path";
 
 // src/utils/fuzzy-match.ts
 function findContiguousIndex(haystack, needle) {
@@ -5056,7 +5494,7 @@ function resolveFileTypeGlobs(fileType) {
 }
 function fileTypeMatcher(fileType) {
   const matchers = (resolveFileTypeGlobs(fileType) ?? []).map(globToRegExp);
-  return (file) => matchers.length === 0 || matchers.some((matcher) => matcher.test(path5.basename(file)));
+  return (file) => matchers.length === 0 || matchers.some((matcher) => matcher.test(path6.basename(file)));
 }
 async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
   const maxResults = clampInt(query.maxResults, 1, 200, 40);
@@ -5064,7 +5502,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
   const summary = query.outputMode === "count" || query.outputMode === "files_with_matches";
   const typeGlobs = resolveFileTypeGlobs(query.fileType);
   const matchesType = fileTypeMatcher(query.fileType);
-  const fileStat = await fs4.stat(searchRoot);
+  const fileStat = await fs5.stat(searchRoot);
   const isFileTarget = fileStat.isFile();
   if (isFileTarget) {
     if (typeGlobs && !matchesType(searchRoot)) {
@@ -5078,12 +5516,12 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
       const rawGlob = negated ? query.glob.slice(1) : query.glob;
       const globRe = globToRegExp(rawGlob);
       const relPosix = relativeFile(baseCwd, searchRoot);
-      const matched = globRe.test(relPosix) || globRe.test(path5.basename(searchRoot));
+      const matched = globRe.test(relPosix) || globRe.test(path6.basename(searchRoot));
       if (negated ? matched : !matched) {
         return { files: [], totalMatches: 0, truncated: false };
       }
     }
-    const fh = await fs4.open(searchRoot, "r");
+    const fh = await fs5.open(searchRoot, "r");
     try {
       const head = Buffer.alloc(Math.min(fileStat.size, 8192));
       const { bytesRead } = await fh.read(head, 0, head.length, 0);
@@ -5110,10 +5548,10 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
   if (query.glob) {
     args.push(`--glob=${query.glob}`);
   }
-  const relNative = path5.relative(baseCwd, searchRoot);
+  const relNative = path6.relative(baseCwd, searchRoot);
   const relRoot = toPosixPath(relNative);
-  const isInsideBaseCwd = relRoot === "" || relRoot !== ".." && !relRoot.startsWith("../") && !path5.isAbsolute(relRoot);
-  const rgSearchTarget = isInsideBaseCwd ? !relNative ? "." : relNative === "-" ? `.${path5.sep}-` : relNative : searchRoot;
+  const isInsideBaseCwd = relRoot === "" || relRoot !== ".." && !relRoot.startsWith("../") && !path6.isAbsolute(relRoot);
+  const rgSearchTarget = isInsideBaseCwd ? !relNative ? "." : relNative === "-" ? `.${path6.sep}-` : relNative : searchRoot;
   const rootSegments = isInsideBaseCwd ? relRoot ? relRoot.split("/") : [] : toPosixPath(searchRoot).split("/").filter(Boolean);
   const positiveGlob = query.glob && !query.glob.startsWith("!") ? query.glob : null;
   for (const dir of [
@@ -5249,9 +5687,9 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
     }
   }
   const toRgArgPath = (rawFile) => {
-    const rel = path5.relative(baseCwd, path5.resolve(baseCwd, rawFile));
-    const chosenPath = rel && rel !== ".." && !rel.startsWith(`..${path5.sep}`) && !path5.isAbsolute(rel) ? rel : rawFile;
-    return chosenPath === "-" ? `.${path5.sep}-` : chosenPath;
+    const rel = path6.relative(baseCwd, path6.resolve(baseCwd, rawFile));
+    const chosenPath = rel && rel !== ".." && !rel.startsWith(`..${path6.sep}`) && !path6.isAbsolute(rel) ? rel : rawFile;
+    return chosenPath === "-" ? `.${path6.sep}-` : chosenPath;
   };
   const rgChunks = [];
   let currentChunk = [];
@@ -5486,12 +5924,12 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     }
     return globNegated ? !matched : matched;
   };
-  const stat = await fs4.stat(searchRoot);
+  const stat = await fs5.stat(searchRoot);
   const perFileCap = stat.isFile() ? maxResults : Math.min(maxResults, 50);
   let targetFiles;
   let discoveryBudgetExceeded = false;
   if (stat.isFile()) {
-    const relPosix = toPosixPath(path5.relative(baseCwd, searchRoot)) || path5.basename(searchRoot);
+    const relPosix = toPosixPath(path6.relative(baseCwd, searchRoot)) || path6.basename(searchRoot);
     targetFiles = globMatchesFile(relPosix) ? [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }] : [];
   } else {
     const includeHidden = Boolean(
@@ -5523,12 +5961,12 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     if (walked.timedOut || walked.dirsTruncated) {
       discoveryBudgetExceeded = true;
     }
-    const rootRel = toPosixPath(path5.relative(baseCwd, searchRoot));
+    const rootRel = toPosixPath(path6.relative(baseCwd, searchRoot));
     const useFastPrefix = Boolean(
-      rootRel === "" || !rootRel.startsWith("..") && !path5.isAbsolute(rootRel)
+      rootRel === "" || !rootRel.startsWith("..") && !path6.isAbsolute(rootRel)
     );
     targetFiles = walked.files.map((rel) => {
-      const abs = path5.join(searchRoot, rel);
+      const abs = path6.join(searchRoot, rel);
       const displayRel = useFastPrefix ? rootRel ? `${rootRel}/${rel}` : rel : relativeFile(baseCwd, abs);
       return { abs, rel: displayRel };
     });
@@ -5598,9 +6036,9 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     const results = await Promise.all(
       batch.map(async ({ abs: absFile, rel: relFile }) => {
         try {
-          const st = await fs4.stat(absFile);
+          const st = await fs5.stat(absFile);
           if (st.size > 2 * 1024 * 1024) return null;
-          const buf = await fs4.readFile(absFile);
+          const buf = await fs5.readFile(absFile);
           if (isLikelyBinary(buf)) return null;
           if (patternBuf && buf.indexOf(patternBuf) === -1) return null;
           const content = buf.toString("utf8");
@@ -5732,13 +6170,13 @@ function buildGlobFallbackPlan(pattern) {
   return null;
 }
 async function formatGlobWalkResult(walked, searchRoot, baseCwd, maxResults, sortBy, notePrefix) {
-  const relPrefix = toPosixPath(path5.relative(baseCwd, searchRoot));
+  const relPrefix = toPosixPath(path6.relative(baseCwd, searchRoot));
   const sortedFiles = [...walked.files].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
   if (sortBy === "mtime") {
     const mtimes = /* @__PURE__ */ new Map();
     for (let i = 0; i < sortedFiles.length; i += 32) {
       await Promise.all(sortedFiles.slice(i, i + 32).map(async (file) => {
-        const stat = await fs4.lstat(path5.join(searchRoot, file)).catch(() => void 0);
+        const stat = await fs5.lstat(path6.join(searchRoot, file)).catch(() => void 0);
         mtimes.set(file, stat?.mtimeMs ?? -Infinity);
       }));
     }
@@ -5776,8 +6214,8 @@ async function runGlobQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
   const matchBasename = !pattern.includes("/");
   const includeHidden = patternTargetsHidden(pattern);
   if (isFileTarget) {
-    const rel = toPosixPath(path5.relative(baseCwd, searchRoot)) || path5.basename(searchRoot);
-    const base = path5.basename(searchRoot);
+    const rel = toPosixPath(path6.relative(baseCwd, searchRoot)) || path6.basename(searchRoot);
+    const base = path6.basename(searchRoot);
     const matched = matcher.test(rel) || matchBasename && matcher.test(base);
     if (matched) return rel;
     const fallback2 = buildGlobFallbackPlan(pattern);
@@ -5846,7 +6284,7 @@ ${rel}` : fallback2.emptyMessage;
   return "(no files matched)";
 }
 function relativeFile(baseCwd, file) {
-  return toPosixPath(path5.relative(baseCwd, path5.resolve(baseCwd, file))) || path5.basename(file);
+  return toPosixPath(path6.relative(baseCwd, path6.resolve(baseCwd, file))) || path6.basename(file);
 }
 async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
   const pattern = query.pattern.trim();
@@ -5863,7 +6301,7 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
     timeoutMs: walkRemainingMs,
     maxDirs: budget.walkMaxDirs
   });
-  const candidates = walked.files.filter(matchesType).map((file) => relativeFile(baseCwd, path5.resolve(searchRoot, file)));
+  const candidates = walked.files.filter(matchesType).map((file) => relativeFile(baseCwd, path6.resolve(searchRoot, file)));
   const { matches, totalMatched } = rankFuzzyPaths(pattern, candidates, maxResults);
   const budgetHit = Boolean(walked.timedOut || walked.dirsTruncated);
   if (matches.length === 0) {
@@ -6202,8 +6640,8 @@ function formatBudgetedContentSection(params) {
     ) : { chars: 0, bytes: 0 };
     const bodyChars = Math.max(0, charBudget - headerCost.chars - worstTruncNotice.chars);
     const bodyBytes = Math.max(0, byteBudget - headerCost.bytes - worstTruncNotice.bytes);
-    const targetOmittedChars = totalFiles > 1 ? Math.max(minOmittedNotice.chars, Math.min(220, Math.floor(bodyChars * 0.25))) : 0;
-    const targetOmittedBytes = totalFiles > 1 ? Math.max(minOmittedNotice.bytes, Math.min(220, Math.floor(bodyBytes * 0.25))) : 0;
+    const targetOmittedChars = totalFiles > 1 ? Math.max(minOmittedNotice.chars, Math.min(720, Math.floor(bodyChars * 0.28))) : 0;
+    const targetOmittedBytes = totalFiles > 1 ? Math.max(minOmittedNotice.bytes, Math.min(720, Math.floor(bodyBytes * 0.28))) : 0;
     const tryAddFirstMatch = (st, reserveChars, reserveBytes) => {
       const first = st.matchEntries[0];
       const markerCost = measureCost(fileOmissionMarker(st.matchEntries.length - 1));
@@ -6408,10 +6846,20 @@ ${line.formatted}`);
     const remChars = charBudget - bodySoFar.length - truncCost.chars;
     const remBytes = byteBudget - Buffer.byteLength(bodySoFar, "utf8") - truncCost.bytes;
     const unshown = states.slice(shownFiles);
+    const formatCompactLineNums = (st) => {
+      const nums = st.matchEntries.slice(0, 4).map((e) => `L${e.lineNumber}`);
+      const suffix = st.matchEntries.length > 4 ? ",..." : "";
+      return `${st.file} (${st.matchEntries.length})@${nums.join(",")}${suffix}`;
+    };
+    const allItemsWithLines = unshown.map(formatCompactLineNums);
+    const allLineWithLines = `
+... [more files: ${allItemsWithLines.join(", ")}]`;
     const allItems = unshown.map((st) => `${st.file} (${st.matchEntries.length})`);
     const allLine = `
 ... [more files: ${allItems.join(", ")}]`;
-    if (allLine.length <= remChars && Buffer.byteLength(allLine, "utf8") <= remBytes) {
+    if (allLineWithLines.length <= remChars && Buffer.byteLength(allLineWithLines, "utf8") <= remBytes) {
+      omittedFilesLine = allLineWithLines;
+    } else if (allLine.length <= remChars && Buffer.byteLength(allLine, "utf8") <= remBytes) {
       omittedFilesLine = allLine;
     } else {
       const named = [];
@@ -6489,12 +6937,12 @@ async function executeSingleQuery(query, index, baseCwd, useRg, budget) {
     const searchRoot = query.path ? resolvePath(query.path, baseCwd) : baseCwd;
     let targetStat;
     try {
-      targetStat = await fs4.stat(searchRoot);
+      targetStat = await fs5.stat(searchRoot);
     } catch {
       throw new Error(`Path does not exist: ${query.path || baseCwd}`);
     }
     if (query.type === "git") {
-      const gitCwd = targetStat.isFile() ? path5.dirname(searchRoot) : searchRoot;
+      const gitCwd = targetStat.isFile() ? path6.dirname(searchRoot) : searchRoot;
       const out = await runGitQuery(query, gitCwd, budget);
       return { header, text: `${header}
 ${out}` };
@@ -6625,7 +7073,7 @@ async function runBatchSearch(input, options = {}) {
   const queries = rawQueries;
   const baseCwd = resolvePath(input.cwd || process.cwd());
   try {
-    const st = await fs4.stat(baseCwd);
+    const st = await fs5.stat(baseCwd);
     if (!st.isDirectory()) {
       return { text: `Error: cwd is not a directory: ${baseCwd}`, isError: true };
     }
@@ -6764,7 +7212,7 @@ function clampInt(val, min, max, fallback = min) {
 }
 
 // src/tools/read-slices.ts
-import path6 from "node:path";
+import path7 from "node:path";
 function isRegexStartContext(line, slashIdx) {
   let j = slashIdx - 1;
   while (j >= 0 && /\s/.test(line[j])) j--;
@@ -9191,7 +9639,7 @@ function extractSfcSymbols(lines, mode) {
   return symbols.length > 0 ? symbols : extractTsJsSymbols(lines);
 }
 function extractSymbolsFromLines(filePath, lines) {
-  const ext = path6.extname(filePath).toLowerCase();
+  const ext = path7.extname(filePath).toLowerCase();
   switch (ext) {
     case ".ts":
     case ".tsx":
@@ -9667,16 +10115,19 @@ async function runReadSlices(input) {
     const outlineResults = await Promise.all(
       outlines.map(async (rawPath) => {
         const absPath = resolvePath(rawPath, baseCwd);
-        const relPath = toPosixPath(path6.relative(baseCwd, absPath)) || path6.basename(absPath);
+        const relPath = toPosixPath(path7.relative(baseCwd, absPath)) || path7.basename(absPath);
         try {
           const { lines } = await loadLines(absPath);
           const symbols = extractSymbolsFromLines(absPath, lines);
           const header = `## Outline: ${relPath} (${lines.length} lines)`;
+          const isLowDensity = lines.length >= 200 && (symbols.length === 0 || lines.length / symbols.length >= 150);
+          const lowDensityNote = isLowDensity ? `
+... [low outline density: ${symbols.length} symbol${symbols.length === 1 ? "" : "s"} in ${lines.length} lines \u2014 heuristic index may miss dynamic/macro syntax; verify with read_file or batch_search]` : "";
           if (symbols.length === 0) {
             return {
               kind: "static",
               fullText: `${header}
-(no top-level symbols detected)`
+(no top-level symbols detected)${lowDensityNote}`
             };
           }
           const formatted = symbols.map(formatSymbolLine);
@@ -9685,7 +10136,7 @@ async function runReadSlices(input) {
             header,
             symbols,
             fullText: `${header}
-${formatted.join("\n")}`
+${formatted.join("\n")}${lowDensityNote}`
           };
         } catch (err) {
           return {
@@ -9708,7 +10159,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}`
           };
         }
         const absPath = resolvePath(req.path, baseCwd);
-        const relPath = toPosixPath(path6.relative(baseCwd, absPath)) || path6.basename(absPath);
+        const relPath = toPosixPath(path7.relative(baseCwd, absPath)) || path7.basename(absPath);
         if (!Array.isArray(req.ranges) || req.ranges.length === 0) {
           return {
             kind: "static",
@@ -9902,7 +10353,7 @@ async function runQuickOutline(input) {
 }
 
 // src/tools/run-checks.ts
-import { promises as fs5 } from "node:fs";
+import { promises as fs6 } from "node:fs";
 import { performance } from "node:perf_hooks";
 async function mapWithConcurrency(items, concurrency, worker) {
   const results = new Array(items.length);
@@ -9986,7 +10437,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
   }
   const baseCwd = resolvePath(input.cwd || process.cwd());
   try {
-    const st = await fs5.stat(baseCwd);
+    const st = await fs6.stat(baseCwd);
     if (!st.isDirectory()) {
       return { text: `Error: cwd is not a directory: ${baseCwd}`, isError: true };
     }
@@ -10021,7 +10472,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
     const cmdCwd = trimmedSpecCwd ? resolvePath(trimmedSpecCwd, baseCwd) : baseCwd;
     if (trimmedSpecCwd) {
       try {
-        const st = await fs5.stat(cmdCwd);
+        const st = await fs6.stat(cmdCwd);
         if (!st.isDirectory()) {
           return {
             text: `Error: commands[${i}].cwd is not a directory: ${cmdCwd}`,
@@ -11074,19 +11525,19 @@ async function runAgyFastCli(argv, io = {}) {
       const fallbackFile = resolvePath(trimmedInputFile, defaultCwd);
       if (fallbackFile !== resolvedFile) {
         try {
-          await fs6.access(resolvedFile);
+          await fs7.access(resolvedFile);
         } catch (err) {
           const code = err?.code;
           if (code === "ENOENT") {
             try {
-              await fs6.access(fallbackFile);
+              await fs7.access(fallbackFile);
               resolvedFile = fallbackFile;
             } catch {
             }
           }
         }
       }
-      const preStat = await fs6.stat(resolvedFile);
+      const preStat = await fs7.stat(resolvedFile);
       if (!preStat.isFile()) {
         throw new Error(`--file path is not a regular file: ${opts.inputFile}`);
       }
@@ -11095,7 +11546,7 @@ async function runAgyFastCli(argv, io = {}) {
       }
       let fh;
       try {
-        fh = await fs6.open(resolvedFile, "r");
+        fh = await fs7.open(resolvedFile, "r");
       } catch (err) {
         if (err?.code === "EISDIR") {
           throw new Error(`--file path is not a regular file: ${opts.inputFile}`);
@@ -11289,9 +11740,9 @@ function shouldCliExitNonZero(tool, result) {
 }
 
 // src/mcp-server-core.ts
-import fs9 from "node:fs";
-import os5 from "node:os";
-import path9 from "node:path";
+import fs10 from "node:fs";
+import os6 from "node:os";
+import path10 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/protocol/mcp.ts
@@ -11935,9 +12386,9 @@ ${serialized}`);
 };
 
 // src/utils/host-compat.ts
-import fs7 from "node:fs";
-import os4 from "node:os";
-import path7 from "node:path";
+import fs8 from "node:fs";
+import os5 from "node:os";
+import path8 from "node:path";
 var HOST_COMPAT_RULES = [
   {
     id: "agy-cli-1.5-call-mcp-tool-empty-edits",
@@ -12206,13 +12657,13 @@ function resolveHostCompat(signals = {}, rules = HOST_COMPAT_RULES) {
 }
 function getConfigPath(env = process.env) {
   const custom = env.AGY_FAST_CACHE_DIR?.trim();
-  const home = process.platform === "win32" ? env.USERPROFILE || env.HOME || os4.homedir() : env.HOME || env.USERPROFILE || os4.homedir();
-  const cacheDir = custom ? path7.resolve(custom) : path7.join(home, ".gemini", "cache", "agy-fast");
-  return path7.join(cacheDir, "config.json");
+  const home = process.platform === "win32" ? env.USERPROFILE || env.HOME || os5.homedir() : env.HOME || env.USERPROFILE || os5.homedir();
+  const cacheDir = custom ? path8.resolve(custom) : path8.join(home, ".gemini", "cache", "agy-fast");
+  return path8.join(cacheDir, "config.json");
 }
 function readSavedEditsFormatSync(env = process.env) {
   try {
-    const raw = fs7.readFileSync(getConfigPath(env), "utf8");
+    const raw = fs8.readFileSync(getConfigPath(env), "utf8");
     const parsed = JSON.parse(raw);
     return parseEditsFormatMode(parsed?.editsFormat) ?? void 0;
   } catch {
@@ -12221,8 +12672,8 @@ function readSavedEditsFormatSync(env = process.env) {
 }
 
 // src/utils/session-workspace.ts
-import fs8 from "node:fs";
-import path8 from "node:path";
+import fs9 from "node:fs";
+import path9 from "node:path";
 
 // src/utils/snapshot.ts
 var SNAPSHOT_COLLAPSE_DIRS = /* @__PURE__ */ new Set([
@@ -12261,12 +12712,12 @@ var MANIFEST_SKIP_SUBDIRS_LOWER = new Set(
 
 // src/utils/session-workspace.ts
 function isFullAbsolutePath(dirPath) {
-  return process.platform === "win32" ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\])/.test(dirPath) : path8.isAbsolute(dirPath);
+  return process.platform === "win32" ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\])/.test(dirPath) : path9.isAbsolute(dirPath);
 }
 function canonicalizeDirSync(dirPath) {
-  const resolved = path8.resolve(dirPath);
+  const resolved = path9.resolve(dirPath);
   try {
-    return typeof fs8.realpathSync.native === "function" ? fs8.realpathSync.native(resolved) : fs8.realpathSync(resolved);
+    return typeof fs9.realpathSync.native === "function" ? fs9.realpathSync.native(resolved) : fs9.realpathSync(resolved);
   } catch {
     return resolved;
   }
@@ -12275,8 +12726,8 @@ function isSameOrSubdir(candidate, root) {
   const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
   const normCandidate = caseInsensitive ? candidate.toLowerCase() : candidate;
   const normRoot = caseInsensitive ? root.toLowerCase() : root;
-  const rel = path8.relative(normRoot, normCandidate);
-  return rel === "" || rel !== ".." && !rel.startsWith(`..${path8.sep}`) && !path8.isAbsolute(rel);
+  const rel = path9.relative(normRoot, normCandidate);
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${path9.sep}`) && !path9.isAbsolute(rel);
 }
 function isInstalledPluginPath(dirPath) {
   const posix = dirPath.replace(/\\/g, "/");
@@ -12286,19 +12737,19 @@ function isInstalledPluginPath(dirPath) {
 }
 function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.env, options = {}) {
   const allowLinkedDevCheckout = options.allowLinkedDevCheckout === true;
-  const resolvedCandidate = path8.resolve(candidateDir);
+  const resolvedCandidate = path9.resolve(candidateDir);
   const canonCandidate = canonicalizeDirSync(resolvedCandidate);
   for (const envRoot of [env.PLUGIN_ROOT, env.AGY_PLUGIN_ROOT]) {
     if (typeof envRoot === "string" && envRoot.trim()) {
       const trimmedEnvRoot = envRoot.trim();
-      const resolvedEnvRoot = path8.resolve(trimmedEnvRoot);
+      const resolvedEnvRoot = path9.resolve(trimmedEnvRoot);
       const canonEnvRoot = canonicalizeDirSync(resolvedEnvRoot);
       if (isSameOrSubdir(canonCandidate, canonEnvRoot)) {
         if (!allowLinkedDevCheckout) {
           return trimmedEnvRoot;
         }
-        const isDevCheckout = fs8.existsSync(
-          path8.join(canonEnvRoot, "src", "mcp-server.ts")
+        const isDevCheckout = fs9.existsSync(
+          path9.join(canonEnvRoot, "src", "mcp-server.ts")
         );
         if (!isDevCheckout || isSameOrSubdir(resolvedCandidate, resolvedEnvRoot) || isInstalledPluginPath(resolvedCandidate)) {
           return trimmedEnvRoot;
@@ -12306,10 +12757,10 @@ function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.en
       }
     }
   }
-  const resolvedScriptRoot = path8.resolve(scriptPluginRoot);
+  const resolvedScriptRoot = path9.resolve(scriptPluginRoot);
   const canonScriptRoot = canonicalizeDirSync(resolvedScriptRoot);
   if (isSameOrSubdir(canonCandidate, canonScriptRoot)) {
-    const isRuntimeOnlyInstall = fs8.existsSync(path8.join(canonScriptRoot, "plugin.json")) && !fs8.existsSync(path8.join(canonScriptRoot, "src", "mcp-server.ts"));
+    const isRuntimeOnlyInstall = fs9.existsSync(path9.join(canonScriptRoot, "plugin.json")) && !fs9.existsSync(path9.join(canonScriptRoot, "src", "mcp-server.ts"));
     if (isInstalledPluginPath(resolvedCandidate) || isInstalledPluginPath(canonScriptRoot) || isRuntimeOnlyInstall) {
       return scriptPluginRoot;
     }
@@ -12319,8 +12770,8 @@ function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.en
 
 // src/mcp-server-core.ts
 var SERVER_VERSION = "0.3.3";
-var DEFAULT_PLUGIN_ROOT = path9.resolve(
-  path9.dirname(fileURLToPath2(import.meta.url)),
+var DEFAULT_PLUGIN_ROOT = path10.resolve(
+  path10.dirname(fileURLToPath2(import.meta.url)),
   ".."
 );
 var ALL_MCP_TOOLS = [
@@ -12520,14 +12971,14 @@ function isSameDir(a, b) {
 }
 function detectNonWorkspaceCwd(env, currentCwd) {
   const canonCwd = canonicalizeDirSync(currentCwd);
-  if (path9.parse(canonCwd).root === canonCwd) {
+  if (path10.parse(canonCwd).root === canonCwd) {
     return { dir: canonCwd, place: "the filesystem root" };
   }
   const driveHome = process.platform === "win32" && typeof env.HOMEDRIVE === "string" && typeof env.HOMEPATH === "string" && env.HOMEDRIVE.trim() && env.HOMEPATH.trim() ? `${env.HOMEDRIVE.trim()}${env.HOMEPATH.trim()}` : "";
   const homes = [env.HOME, env.USERPROFILE, driveHome].map((h) => typeof h === "string" ? h.trim() : "").filter((h) => h && isFullAbsolutePath(h));
   if (homes.length === 0 && env === process.env) {
     try {
-      const osHome = os5.homedir();
+      const osHome = os6.homedir();
       if (isFullAbsolutePath(osHome)) homes.push(osHome);
     } catch {
     }
@@ -12568,16 +13019,16 @@ function extractLineRangePathPrefix(spec) {
   return trimmed.slice(0, colonIdx).trim();
 }
 function nearestExistingDirSync(targetPath) {
-  let cur = path9.resolve(targetPath);
+  let cur = path10.resolve(targetPath);
   for (let depth = 0; depth < 32; depth++) {
     try {
-      const st = fs9.statSync(cur);
+      const st = fs10.statSync(cur);
       if (st.isDirectory()) return cur;
-      const parent = path9.dirname(cur);
+      const parent = path10.dirname(cur);
       if (parent === cur) return null;
       cur = parent;
     } catch {
-      const parent = path9.dirname(cur);
+      const parent = path10.dirname(cur);
       if (parent === cur) return null;
       cur = parent;
     }
@@ -12793,11 +13244,11 @@ function createAgyFastServer(options = {}) {
         value: { ...args, cwd: void 0 }
       };
     }
-    if (!path9.isAbsolute(rawCwd) && !isHomePath) {
+    if (!path10.isAbsolute(rawCwd) && !isHomePath) {
       if (defaultCwd) {
         return {
           ok: true,
-          value: { ...args, cwd: path9.resolve(defaultCwd, rawCwd) }
+          value: { ...args, cwd: path10.resolve(defaultCwd, rawCwd) }
         };
       }
       const pluginFallbackDir = detectPluginInstallCwd(
@@ -12839,12 +13290,12 @@ function createAgyFastServer(options = {}) {
       if (typeof rawCwd !== "string" || !rawCwd.trim()) return true;
       const trimmed = rawCwd.trim();
       const isHome = trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\");
-      return !path9.isAbsolute(trimmed) && !isHome;
+      return !path10.isAbsolute(trimmed) && !isHome;
     },
     onWorkspaceRoots: (paths) => {
       for (const candidate of paths) {
         try {
-          if (fs9.statSync(candidate).isDirectory()) {
+          if (fs10.statSync(candidate).isDirectory()) {
             defaultCwd = candidate;
             return;
           }

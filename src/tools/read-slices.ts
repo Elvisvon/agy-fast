@@ -3582,10 +3582,16 @@ export async function runReadSlices(
           const { lines } = await loadLines(absPath);
           const symbols = extractSymbolsFromLines(absPath, lines);
           const header = `## Outline: ${relPath} (${lines.length} lines)`;
+          const isLowDensity =
+            lines.length >= 200 &&
+            (symbols.length === 0 || lines.length / symbols.length >= 150);
+          const lowDensityNote = isLowDensity
+            ? `\n... [low outline density: ${symbols.length} symbol${symbols.length === 1 ? "" : "s"} in ${lines.length} lines — heuristic index may miss dynamic/macro syntax; verify with read_file or batch_search]`
+            : "";
           if (symbols.length === 0) {
             return {
               kind: "static",
-              fullText: `${header}\n(no top-level symbols detected)`,
+              fullText: `${header}\n(no top-level symbols detected)${lowDensityNote}`,
             };
           }
           const formatted = symbols.map(formatSymbolLine);
@@ -3593,7 +3599,7 @@ export async function runReadSlices(
             kind: "outline",
             header,
             symbols,
-            fullText: `${header}\n${formatted.join("\n")}`,
+            fullText: `${header}\n${formatted.join("\n")}${lowDensityNote}`,
           };
         } catch (err) {
           return {

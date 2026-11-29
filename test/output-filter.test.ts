@@ -870,4 +870,78 @@ describe("output-filter", () => {
       assert.equal(adv.collapsedLines, 0);
     }
   });
+
+  it("surfaces Exit-0 warning radar (0 tests ran, hidden skipped, compiler warnings) with 0 B overhead on clean pass", () => {
+    // 1. Clean passing output adds 0 extra noise
+    const clean = formatCompactCommandOutput({
+      stdout: "✓ 42 tests passed in 1.2s\n0 warnings, 0 errors\n",
+      stderr: "",
+      exitCode: 0,
+      timedOut: false,
+      maxChars: 1000,
+    });
+    assert.doesNotMatch(clean, /WARNING:|skipped|warning\s*\(e\.g\./i);
+
+    // 2. Zero-test false pass triggers explicit warning
+    const zeroTests = formatCompactCommandOutput({
+      stdout: "collected 0 items\nno tests ran in 0.01s\n",
+      stderr: "",
+      exitCode: 0,
+      timedOut: false,
+      maxChars: 1000,
+    });
+    assert.match(zeroTests, /WARNING: 0 tests ran!/);
+
+    // 3. Hidden non-zero skipped count on an earlier line surfaces on compact Exit 0
+    const hiddenSkip = formatCompactCommandOutput({
+      stdout: [
+        "Tests: 3 skipped, 12 passed",
+        "Done in 1.4s",
+      ].join("\n"),
+      stderr: "",
+      exitCode: 0,
+      timedOut: false,
+      maxChars: 1000,
+    });
+    assert.match(hiddenSkip, /3 skipped/);
+
+    // 4. Compiler / linter warnings on Exit 0 surface count + sample
+    const lintWarns = formatCompactCommandOutput({
+      stdout: [
+        "src/a.ts:12:5 warning TS6133: 'unusedA' is declared but its value is never read.",
+        "src/b.ts:24:3 warning TS6133: 'unusedB' is declared but its value is never read.",
+        "src/c.ts:30:1 warning: deprecated API usage",
+        "Built in 0.85s",
+      ].join("\n"),
+      stderr: "",
+      exitCode: 0,
+      timedOut: false,
+      maxChars: 1000,
+    });
+    assert.match(lintWarns, /3 warnings \(e\.g\./);
+  });
+
+  it("deduplicates >=4 identical structured compiler errors on overflow while preserving distinct root causes", () => {
+    const lines = [
+      "src/root1.ts(5,1): error TS2304: Cannot find name 'PRIMARY_ROOT_A'",
+      ...Array.from(
+        { length: 25 },
+        (_, i) => `src/f${i}.ts(${i + 1},3): error TS2322: Type 'string' is not assignable to type 'number'.`,
+      ),
+      "src/root2.ts(42,7): error TS2339: Property 'SECOND_DISTINCT_CAUSE' does not exist on type 'Config'.",
+      "Found 27 errors.",
+    ];
+    const meta = formatCompactCommandOutputWithMeta({
+      stdout: lines.join("\n"),
+      stderr: "",
+      exitCode: 2,
+      timedOut: false,
+      maxChars: 900,
+    });
+    assert.equal(meta.truncated, true);
+    assert.ok(meta.text.length <= 900);
+    assert.match(meta.text, /PRIMARY_ROOT_A/);
+    assert.match(meta.text, /SECOND_DISTINCT_CAUSE/);
+    assert.match(meta.text, /\[truncated: 23 lines omitted\] \(\+23 similar:/);
+  });
 });

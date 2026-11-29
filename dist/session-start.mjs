@@ -1968,6 +1968,12 @@ function parseToolLoadingMode(raw) {
   if (v === "eager" || v === "lazy") return v;
   return null;
 }
+function parseToolProfile(raw) {
+  if (typeof raw !== "string") return null;
+  const v = raw.trim().toLowerCase();
+  if (v === "full" || v === "readonly" || v === "minimal") return v;
+  return null;
+}
 async function resolveUpdaterSettings(env = process.env) {
   const cfg = await readUpdaterConfig(env);
   const envMode = parseAutoUpdateMode(env.AGY_FAST_AUTO_UPDATE);
@@ -1982,6 +1988,9 @@ async function resolveUpdaterSettings(env = process.env) {
   const envToolLoading = parseToolLoadingMode(env.AGY_FAST_TOOL_LOADING);
   const cfgToolLoading = parseToolLoadingMode(cfg.toolLoading);
   const toolLoading = envToolLoading ?? cfgToolLoading ?? "eager";
+  const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
+  const cfgToolProfile = parseToolProfile(cfg.toolProfile);
+  const toolProfile = envToolProfile ?? cfgToolProfile ?? "full";
   const repoUrl = env.AGY_FAST_REPO?.trim() || cfg.repoUrl?.trim() || DEFAULT_REPO_URL;
   return {
     mode,
@@ -1989,7 +1998,8 @@ async function resolveUpdaterSettings(env = process.env) {
     checkIntervalMs: Math.round(checkIntervalHours * 3600 * 1e3),
     channel,
     repoUrl,
-    toolLoading
+    toolLoading,
+    toolProfile
   };
 }
 async function readInstalledVersion(pluginDir) {
@@ -2082,6 +2092,75 @@ function spawnBackgroundUpdateCheck(pluginDir, env = process.env) {
 // src/session-start.ts
 var MAX_STDIN_BYTES = 256 * 1024;
 var MAX_SNAPSHOT_BYTES = 1500;
+var LAZY_TOOL_SCHEMA_HINTS = [
+  [
+    "batch_search",
+    'batch_search{cwd?,queries:[{type:"text"|"regex"|"glob"|"fuzzy"|"git",pattern,path?,glob?,fileType?,multiline?,outputMode?,sortBy?,caseSensitive?,contextLines?,maxResults?}],maxChars?}'
+  ],
+  [
+    "apply_edits",
+    "apply_edits{cwd?,edits:[{path,hunks?:[{target,replacement,startLine?,endLine?,replaceAll?}],create?,overwrite?}],dryRun?,bestEffort?,diff?,verify?,verifyTimeoutSec?,maxVerifyChars?}"
+  ],
+  ["quick_outline", "quick_outline{cwd?,paths,maxChars?}"],
+  ["read_slices", "read_slices{cwd?,outlines?,slices?,lineRanges?,maxChars?}"],
+  [
+    "run_checks",
+    "run_checks{cwd?,commands:[{name?,command,cwd?,timeoutSec?}],concurrency?,timeoutSec?,outputMode?,maxChars?}"
+  ]
+];
+async function inspectInstalledMcpConfig(pluginDir) {
+  try {
+    const raw = await fs4.readFile(path6.join(pluginDir, "mcp_config.json"), "utf8");
+    const parsed = JSON.parse(raw);
+    const servers = parsed?.mcpServers;
+    const fast = servers?.fast;
+    if (!fast || typeof fast !== "object" || Array.isArray(fast)) {
+      return { found: false, hasEagerTools: true, configuredTools: null };
+    }
+    const toolsMap = fast.tools;
+    let hasEagerTools = false;
+    if (toolsMap && typeof toolsMap === "object" && !Array.isArray(toolsMap)) {
+      for (const val of Object.values(toolsMap)) {
+        if (val && typeof val === "object" && val.eager === true) {
+          hasEagerTools = true;
+          break;
+        }
+      }
+    }
+    let rawTools = null;
+    if (Array.isArray(fast.args)) {
+      for (let i = 0; i < fast.args.length; i++) {
+        const a = fast.args[i];
+        if (a === "--tools" && typeof fast.args[i + 1] === "string") {
+          rawTools = fast.args[i + 1];
+          break;
+        }
+        if (typeof a === "string" && a.startsWith("--tools=")) {
+          rawTools = a.slice("--tools=".length);
+          break;
+        }
+      }
+    }
+    if (!rawTools && fast.env && typeof fast.env === "object" && !Array.isArray(fast.env)) {
+      const envTools = fast.env.AGY_FAST_TOOLS;
+      if (typeof envTools === "string" && envTools.trim()) {
+        rawTools = envTools;
+      }
+    }
+    const configuredTools = rawTools ? rawTools.split(",").map((s) => s.trim()).filter(Boolean) : null;
+    return { found: true, hasEagerTools, configuredTools };
+  } catch {
+    return { found: false, hasEagerTools: true, configuredTools: null };
+  }
+}
+function formatLazySchemasNotice(configuredTools) {
+  const allowed = configuredTools && configuredTools.length > 0 ? new Set(configuredTools) : null;
+  const parts = LAZY_TOOL_SCHEMA_HINTS.filter(([name]) => !allowed || allowed.has(name)).map(
+    ([, hint]) => hint
+  );
+  if (parts.length === 0) return null;
+  return `[agy-fast lazy schemas] ServerName="agy-fast_fast": ${parts.join("; ")}`;
+}
 async function readStdin(timeoutMs = 1500) {
   return new Promise((resolve) => {
     const chunks = [];
@@ -2209,8 +2288,10 @@ async function main() {
     }
     const ruleLimitNotice = formatRuleLimitNotice(oversizedRuleFiles);
     let updateNotice = null;
+    let resolvedToolLoading = "eager";
     try {
       const settings = await resolveUpdaterSettings();
+      resolvedToolLoading = settings.toolLoading;
       if (settings.mode !== "off") {
         const [currentVersion, state] = await Promise.all([
           readInstalledVersion(pluginDir),
@@ -2240,9 +2321,10 @@ async function main() {
     } catch {
     }
     let compatNotice = null;
+    let hostCompat = null;
     try {
       const configEditsFormat = await readSavedEditsFormat(process.env);
-      const hostCompat = resolveHostCompat({
+      hostCompat = resolveHostCompat({
         transcriptPath: typeof payload.transcriptPath === "string" ? payload.transcriptPath : typeof payload.transcript_path === "string" ? payload.transcript_path : void 0,
         artifactDirectoryPath: typeof payload.artifactDirectoryPath === "string" ? payload.artifactDirectoryPath : typeof payload.artifact_directory_path === "string" ? payload.artifact_directory_path : void 0,
         modelName: typeof payload.modelName === "string" ? payload.modelName : typeof payload.model_name === "string" ? payload.model_name : void 0,
@@ -2252,9 +2334,23 @@ async function main() {
       compatNotice = formatSessionStartCompatNotice(hostCompat);
     } catch {
     }
-    const trailingNotices = [ruleLimitNotice, compatNotice, updateNotice].filter(
-      (n) => Boolean(n)
-    );
+    let lazySchemasNotice = null;
+    try {
+      const mcpInfo = await inspectInstalledMcpConfig(pluginDir);
+      const envToolLoading = process.env.AGY_FAST_TOOL_LOADING?.trim().toLowerCase();
+      const preEagerCliRule = hostCompat?.editsFormatSource === "compat-rule";
+      const isLazyActive = envToolLoading === "lazy" ? true : envToolLoading === "eager" ? preEagerCliRule : resolvedToolLoading === "lazy" || mcpInfo.found && !mcpInfo.hasEagerTools || preEagerCliRule;
+      if (isLazyActive) {
+        lazySchemasNotice = formatLazySchemasNotice(mcpInfo.configuredTools);
+      }
+    } catch {
+    }
+    const trailingNotices = [
+      ruleLimitNotice,
+      compatNotice,
+      lazySchemasNotice,
+      updateNotice
+    ].filter((n) => Boolean(n));
     let messageText = snapshot;
     if (trailingNotices.length > 0) {
       const suffix = trailingNotices.join("\n");

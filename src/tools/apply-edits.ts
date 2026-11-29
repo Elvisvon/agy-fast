@@ -1,6 +1,7 @@
 import { isUtf8 } from "node:buffer";
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import vm from "node:vm";
 import {
   formatCorruptedArrayError,
   isPlainObject,
@@ -9,6 +10,7 @@ import {
   withValidationExample,
   type CorruptedItem,
 } from "../utils/arg-validation.js";
+import { saveEditCheckpoint } from "../utils/checkpoints.js";
 import { MCP_CALL_BUDGET_SEC, runShellCommandAsync } from "../utils/exec-utils.js";
 import {
   detectUtf16Bom,
@@ -86,6 +88,162 @@ interface PlannedWrite {
   isNoOp: boolean;
   shiftedHunks?: string[];
   diffText?: string;
+  syntaxWarning?: string | null;
+}
+
+const ESM_SYNTAX_HINT_RE = /^\s*(?:import\s+(?:[\w*{'"`]|type\s)|export\s+(?:default|const|let|var|function|async|class|type|interface|\{|\*))/m;
+
+function checkWrittenSyntax(relPath: string, content: string): string | null {
+  const ext = path.extname(relPath).toLowerCase();
+  if (ext === ".json") {
+    try {
+      JSON.parse(content.startsWith("\uFEFF") ? content.slice(1) : content);
+      return null;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return msg.split(/\r?\n/)[0]?.slice(0, 120) || "Invalid JSON";
+    }
+  }
+  if (ext === ".cjs" || (ext === ".js" && !ESM_SYNTAX_HINT_RE.test(content))) {
+    try {
+      const stripped = content.replace(/^\uFEFF/, "").replace(/^#![^\n]*\n/, "\n");
+      // Compile-only syntax validation via node:vm (never executes code)
+      new vm.Script(stripped, { filename: relPath });
+      return null;
+    } catch (err) {
+      if (err instanceof SyntaxError) {
+        const msg = err.message.split(/\r?\n/)[0]?.slice(0, 120);
+        return msg || "SyntaxError";
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+function findUniqueWhitespaceNormalizedMatch(
+  normalizedContent: string,
+  lineStarts: number[],
+  normTarget: string,
+  normReplacement: string,
+  windowStart: number,
+  windowEnd: number,
+): { start: number; end: number; adjustedReplacement: string; kind: "trailing-ws" | "indent" } | null {
+  const targetLines = normTarget.split("\n");
+  // Require multi-line block with at least 2 non-empty lines to prevent risky 1-line fuzzy matches
+  const nonEmptyTargetCount = targetLines.filter((l) => l.trim().length > 0).length;
+  if (targetLines.length < 2 || nonEmptyTargetCount < 2) return null;
+
+  const contentLines = normalizedContent.split("\n");
+  const startLineIdx = Math.max(0, offsetToLine(lineStarts, windowStart) - 1);
+  const endLineIdx = Math.min(
+    contentLines.length - 1,
+    offsetToLine(lineStarts, Math.max(windowStart, windowEnd - 1)) - 1,
+  );
+  const maxStartIdx = endLineIdx - targetLines.length + 1;
+  if (maxStartIdx < startLineIdx) return null;
+
+  const targetTrimEnd = targetLines.map((l) => l.trimEnd());
+  const targetTrimmed = targetLines.map((l) => l.trim());
+  const targetLeadings = targetLines.map((l) => /^([ \t]*)/.exec(l)?.[1] ?? "");
+
+  let matchFound: {
+    startIdx: number;
+    kind: "trailing-ws" | "indent";
+    indentPrefixAdd: string;
+    indentPrefixStrip: string;
+  } | null = null;
+
+  for (let i = startLineIdx; i <= maxStartIdx; i++) {
+    // 1. Check trailing-whitespace-only match
+    let trailingMatch = true;
+    for (let k = 0; k < targetLines.length; k++) {
+      if ((contentLines[i + k] ?? "").trimEnd() !== targetTrimEnd[k]) {
+        trailingMatch = false;
+        break;
+      }
+    }
+    if (trailingMatch) {
+      if (matchFound) return null; // ambiguous
+      matchFound = { startIdx: i, kind: "trailing-ws", indentPrefixAdd: "", indentPrefixStrip: "" };
+      continue;
+    }
+
+    // 2. Check uniform indentation shift across every non-empty line
+    let indentMatch = true;
+    let deltaInitialized = false;
+    let addPrefix = "";
+    let stripPrefix = "";
+    for (let k = 0; k < targetLines.length; k++) {
+      const fLine = contentLines[i + k] ?? "";
+      const fTrim = fLine.trim();
+      const tTrim = targetTrimmed[k]!;
+      if (fTrim !== tTrim) {
+        indentMatch = false;
+        break;
+      }
+      if (tTrim.length === 0) continue;
+      const fLead = /^([ \t]*)/.exec(fLine)?.[1] ?? "";
+      const tLead = targetLeadings[k]!;
+      let curAdd = "";
+      let curStrip = "";
+      if (fLead.startsWith(tLead)) {
+        curAdd = fLead.slice(tLead.length);
+      } else if (tLead.startsWith(fLead)) {
+        curStrip = tLead.slice(fLead.length);
+      } else {
+        indentMatch = false;
+        break;
+      }
+      if (!deltaInitialized) {
+        addPrefix = curAdd;
+        stripPrefix = curStrip;
+        deltaInitialized = true;
+      } else if (curAdd !== addPrefix || curStrip !== stripPrefix) {
+        indentMatch = false;
+        break;
+      }
+    }
+    if (indentMatch && deltaInitialized && (addPrefix.length > 0 || stripPrefix.length > 0)) {
+      if (matchFound) return null; // ambiguous
+      matchFound = {
+        startIdx: i,
+        kind: "indent",
+        indentPrefixAdd: addPrefix,
+        indentPrefixStrip: stripPrefix,
+      };
+    }
+  }
+
+  if (!matchFound) return null;
+  const startOffset = lineStarts[matchFound.startIdx] ?? 0;
+  const endLinePos = matchFound.startIdx + targetLines.length - 1;
+  const endLineStart = lineStarts[endLinePos] ?? normalizedContent.length;
+  const endOffset = endLineStart + (contentLines[endLinePos]?.length ?? 0);
+
+  let adjustedReplacement = normReplacement;
+  if (matchFound.kind === "indent") {
+    adjustedReplacement = normReplacement
+      .split("\n")
+      .map((line) => {
+        if (line.trim().length === 0) return line;
+        if (matchFound!.indentPrefixAdd) {
+          return `${matchFound!.indentPrefixAdd}${line}`;
+        }
+        if (matchFound!.indentPrefixStrip && line.startsWith(matchFound!.indentPrefixStrip)) {
+          return line.slice(matchFound!.indentPrefixStrip.length);
+        }
+        return line;
+      })
+      .join("\n");
+  }
+
+  return {
+    start: startOffset,
+    end: endOffset,
+    adjustedReplacement,
+    kind: matchFound.kind,
+  };
 }
 
 function computeLineStarts(text: string): number[] {
@@ -437,6 +595,36 @@ function planHunksForContent(
     }
 
     if (foundOffsets.length === 0) {
+      // Unique multi-line trailing-whitespace or uniform-indent recovery (non-replaceAll only)
+      if (!hunk.replaceAll) {
+        const wsRecovery = findUniqueWhitespaceNormalizedMatch(
+          normalizedContent,
+          lineStarts,
+          normTarget,
+          normReplacement,
+          windowStart,
+          windowEnd,
+        );
+        if (wsRecovery) {
+          const toLabel = formatMatchLineRange(
+            lineStarts,
+            wsRecovery.start,
+            wsRecovery.end - wsRecovery.start,
+          );
+          shiftedHunks.push(
+            wsRecovery.kind === "indent"
+              ? `auto-indented ${toLabel}`
+              : `auto-ws ${toLabel}`,
+          );
+          spans.push({
+            start: wsRecovery.start,
+            end: wsRecovery.end,
+            replacement: wsRecovery.adjustedReplacement,
+            hunkIndex: idx,
+          });
+          continue;
+        }
+      }
       const hasRange = hunk.startLine !== undefined || hunk.endLine !== undefined;
       const rangeNote = hasRange
         ? ` within lines ${hunk.startLine ?? 1}-${hunk.endLine ?? lineStarts.length}`
@@ -1150,7 +1338,7 @@ function formatBestEffortPartialResult(params: {
   const { partialHeader, errors, summaryLines, noOpCount, dryRun, verifySkipped, maxBytes } = params;
   const failedHeading = dryRun
     ? "Failed (correct these files and retry the full dry run):"
-    : "Failed (retry all intended edits for these failed files; skip applied files):";
+    : "[ACTION REQUIRED] Failed (retry all intended edits for these failed files; skip applied files):";
   const failedFull = `${failedHeading}\n- ${errors.join("\n- ")}`;
   const appliedFull = `Applied:\n${summaryLines.join("\n")}`;
   const verifyNote = verifySkipped
@@ -2211,6 +2399,7 @@ export async function runApplyEdits(
   }
 
   // Phase 2: write valid planned files (unless dryRun)
+  let checkpointId: string | null = null;
   if (!input.dryRun) {
     try {
       await commitPlannedWrites(plans);
@@ -2219,6 +2408,34 @@ export async function runApplyEdits(
         text: `Write failed (changes rolled back): ${err instanceof Error ? err.message : String(err)}`,
         isError: true,
       };
+    }
+    const mutatedPlans = plans.filter((p) => !p.isNoOp);
+    if (mutatedPlans.length > 0) {
+      checkpointId = saveEditCheckpoint({
+        cwd: baseCwd,
+        plans: mutatedPlans.map((p) => ({
+          absPath: p.writeTargetPath,
+          relPath: p.relPath,
+          existed: p.existed,
+          originalBuffer: p.originalBuffer,
+          newContent: p.newContent,
+          originalMode: p.originalMode,
+          diffText:
+            p.diffText ??
+            (buildCompactDiffForCreate(
+              p.relPath,
+              p.originalBuffer,
+              p.newContent.replace(/\r\n/g, "\n"),
+              p.existed,
+            ) || undefined),
+        })),
+      });
+    }
+  }
+
+  for (const p of plans) {
+    if (!p.isNoOp) {
+      p.syntaxWarning = checkWrittenSyntax(p.relPath, p.newContent);
     }
   }
 
@@ -2231,11 +2448,13 @@ export async function runApplyEdits(
       p.shiftedHunks && p.shiftedHunks.length > 0
         ? `; auto-shifted ${p.shiftedHunks.join(", ")}`
         : "";
+    const syntaxNote = p.syntaxWarning ? `; [syntax warning: ${p.syntaxWarning}]` : "";
     const action = p.created
       ? "created"
       : `updated (${p.hunkCount} match${p.hunkCount === 1 ? "" : "es"}${shiftedNote})`;
-    return `- ${p.relPath}: ${action}, lines ${deltaStr}`;
+    return `- ${p.relPath}: ${action}, lines ${deltaStr}${syntaxNote}`;
   });
+  void checkpointId;
   const noOpCount = plans.filter((p) => p.isNoOp).length;
   const writtenCount = plans.length - noOpCount;
 

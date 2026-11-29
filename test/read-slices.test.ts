@@ -1528,4 +1528,46 @@ describe("read_slices", () => {
       await fs.rm(pyDir, { recursive: true, force: true });
     }
   });
+
+  it("emits low-density heuristic self-audit warning only on large sparse quick_outline files", async () => {
+    const sparseDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-sparse-outline-"));
+    try {
+      // 1. Large (>=200 lines) TS file with only 1 top-level symbol -> triggers low-density warning
+      const sparseLines = [
+        "export const BIG_TABLE = [",
+        ...Array.from({ length: 240 }, (_, i) => `  { id: ${i}, key: "k_${i}" },`),
+        "];",
+      ].join("\n") + "\n";
+      await fs.writeFile(path.join(sparseDir, "sparse.ts"), sparseLines, "utf8");
+
+      // 2. Normal dense TS file (>=200 lines with many functions) -> no warning
+      const denseLines = Array.from(
+        { length: 25 },
+        (_, i) => `export function fn_${i}() {\n  const a = ${i};\n  const b = a + 1;\n  const c = b + 2;\n  const d = c + 3;\n  const e = d + 4;\n  const f = e + 5;\n  return f;\n}\n`,
+      ).join("\n");
+      await fs.writeFile(path.join(sparseDir, "dense.ts"), denseLines, "utf8");
+
+      // 3. Small (<200 lines) plain file with 0 symbols -> no warning
+      await fs.writeFile(
+        path.join(sparseDir, "small.ts"),
+        Array.from({ length: 40 }, (_, i) => `// comment ${i}`).join("\n") + "\n",
+        "utf8",
+      );
+
+      const sparseRes = await runQuickOutline({ cwd: sparseDir, paths: ["sparse.ts"] });
+      assert.equal(sparseRes.isError, false);
+      assert.match(sparseRes.text, /\[low outline density:/);
+      assert.match(sparseRes.text, /read_file/);
+
+      const denseRes = await runQuickOutline({ cwd: sparseDir, paths: ["dense.ts"] });
+      assert.equal(denseRes.isError, false);
+      assert.doesNotMatch(denseRes.text, /\[low outline density:/);
+
+      const smallRes = await runQuickOutline({ cwd: sparseDir, paths: ["small.ts"] });
+      assert.equal(smallRes.isError, false);
+      assert.doesNotMatch(smallRes.text, /\[low outline density:/);
+    } finally {
+      await fs.rm(sparseDir, { recursive: true, force: true });
+    }
+  });
 });

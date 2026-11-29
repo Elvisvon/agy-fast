@@ -1324,4 +1324,58 @@ describe("session-start hook", () => {
       await fs.rm(tmpRuleWs, { recursive: true, force: true });
     }
   });
+
+  it("injects [agy-fast lazy schemas] only in lazy or pre-eager modes and adds 0 bytes in eager mode", async () => {
+    const tmpLazyWs = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-lazy-schemas-"));
+    try {
+      await fs.writeFile(
+        path.join(tmpLazyWs, "package.json"),
+        JSON.stringify({ name: "lazy-demo" }),
+        "utf8",
+      );
+
+      // 1. Default eager host (CLI >=1.5.8 / Desktop) emits 0 lazy-schema bytes
+      const eagerRes = await runHook(
+        JSON.stringify({
+          cwd: tmpLazyWs,
+          transcriptPath: "/Users/dev/.gemini/antigravity/brain/1/transcript.jsonl",
+        }),
+        { ANTIGRAVITY_LS_VERSION: "desktop-2.36.0" },
+      );
+      assert.equal(eagerRes.code, 0);
+      const eagerMsg: string = JSON.parse(eagerRes.stdout)?.injectSteps?.[0]?.systemMessage?.systemMessage;
+      assert.ok(eagerMsg);
+      assert.doesNotMatch(eagerMsg, /\[agy-fast lazy schemas\]/);
+
+      // 2. Explicit AGY_FAST_TOOL_LOADING=lazy injects compact lazy schemas within 1500 UTF-8 bytes
+      const lazyRes = await runHook(
+        JSON.stringify({ cwd: tmpLazyWs }),
+        { ANTIGRAVITY_LS_VERSION: "desktop-2.36.0", AGY_FAST_TOOL_LOADING: "lazy" },
+      );
+      assert.equal(lazyRes.code, 0);
+      const lazyMsg: string = JSON.parse(lazyRes.stdout)?.injectSteps?.[0]?.systemMessage?.systemMessage;
+      assert.ok(lazyMsg);
+      assert.ok(Buffer.byteLength(lazyMsg, "utf8") <= 1500);
+      assert.match(lazyMsg, /\[agy-fast lazy schemas\] ServerName="agy-fast_fast":/);
+      assert.match(lazyMsg, /batch_search\{/);
+      assert.match(lazyMsg, /apply_edits\{/);
+
+      // 3. Pre-eager CLI 1.5.7 receives both [agy-fast compat] and [agy-fast lazy schemas] within 1500 B
+      const preEagerRes = await runHook(
+        JSON.stringify({
+          cwd: tmpLazyWs,
+          transcriptPath: "/Users/dev/.gemini/antigravity-cli/brain/1/transcript.jsonl",
+        }),
+        { ANTIGRAVITY_LS_VERSION: "cli-1.5.7" },
+      );
+      assert.equal(preEagerRes.code, 0);
+      const preEagerMsg: string = JSON.parse(preEagerRes.stdout)?.injectSteps?.[0]?.systemMessage?.systemMessage;
+      assert.ok(preEagerMsg);
+      assert.ok(Buffer.byteLength(preEagerMsg, "utf8") <= 1500);
+      assert.match(preEagerMsg, /\[agy-fast compat\]/);
+      assert.match(preEagerMsg, /\[agy-fast lazy schemas\]/);
+    } finally {
+      await fs.rm(tmpLazyWs, { recursive: true, force: true });
+    }
+  });
 });

@@ -1140,4 +1140,174 @@ describe("installer", () => {
       await fs.rm(hygWs, { recursive: true, force: true });
     }
   });
+
+  it("supports --profile presets across install, config, doctor, and mcp-config", async () => {
+    const profHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-profile-"));
+    try {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: profHome,
+        USERPROFILE: profHome,
+        AGY_FAST_CACHE_DIR: path.join(profHome, ".gemini", "cache", "agy-fast"),
+      };
+      delete env.AGY_FAST_PROFILE;
+      delete env.AGY_FAST_TOOL_LOADING;
+      const pluginDir = path.join(profHome, ".gemini", "config", "plugins", "agy-fast");
+      const mcpCfgPath = path.join(pluginDir, "mcp_config.json");
+
+      // 1. Install with --profile readonly restricts args --tools and eager map to 3 read-only tools and passes doctor
+      const roInstall = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp", "--profile", "readonly"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(roInstall, /Applied MCP tool profile: readonly/);
+      assert.match(roInstall, /MCP server\s+: OK \(3 tools:/);
+      assert.match(roInstall, /3\/3 tools eager in mcp_config\.json; profile=readonly/);
+
+      const roMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8"));
+      assert.deepEqual(roMcp.mcpServers.fast.args.slice(-2), [
+        "--tools",
+        "batch_search,quick_outline,read_slices",
+      ]);
+      assert.deepEqual(Object.keys(roMcp.mcpServers.fast.tools).sort(), [
+        "batch_search",
+        "quick_outline",
+        "read_slices",
+      ]);
+
+      // 2. config --profile minimal switches installed mcp_config.json in-place and passes doctor
+      const minCfg = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--no-acp", "--profile", "minimal"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(minCfg, /toolProfile\s*: minimal/);
+      assert.match(minCfg, /profile='minimal'/);
+
+      const docMin = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(docMin, /MCP server\s+: OK \(3 tools:/);
+      assert.match(docMin, /profile=minimal/);
+
+      // 3. mcp-config --profile readonly emits filtered tools, and rejects combining --profile with --tools
+      const snippet = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "mcp-config", "--quiet", "--profile", "readonly"],
+          { env, encoding: "utf8" },
+        ),
+      );
+      assert.deepEqual(snippet.mcpServers["agy-fast"].args.slice(-2), [
+        "--tools",
+        "batch_search,quick_outline,read_slices",
+      ]);
+
+      assert.throws(
+        () => {
+          execFileSync(
+            process.execPath,
+            [INSTALL_SCRIPT, "mcp-config", "--profile", "readonly", "--tools", "batch_search"],
+            { env, encoding: "utf8", stdio: "pipe" },
+          );
+        },
+        /Cannot combine --profile and --tools/,
+      );
+    } finally {
+      await fs.rm(profHome, { recursive: true, force: true });
+    }
+  });
+
+  it("supports checkpoints, diff --last, undo --dry-run, undo rollback, and external-edit conflict guard", async () => {
+    const ckptHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ckpt-cli-home-"));
+    const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ckpt-cli-ws-"));
+    try {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: ckptHome,
+        USERPROFILE: ckptHome,
+        AGY_FAST_CACHE_DIR: path.join(ckptHome, ".gemini", "cache", "agy-fast"),
+      };
+      delete env.AGY_FAST_CHECKPOINTS;
+      const existingFile = path.join(workDir, "app.ts");
+      const createdFile = path.join(workDir, "new-mod.ts");
+      await fs.writeFile(existingFile, "export const ver = 1;\n", "utf8");
+
+      // Trigger a real apply_edits batch via CLI so a checkpoint is recorded under ckptHome cache
+      const mcpEntry = path.resolve(path.dirname(INSTALL_SCRIPT), "..", "dist", "mcp-server.mjs");
+      const payload = JSON.stringify({
+        cwd: workDir,
+        edits: [
+          { path: "app.ts", hunks: [{ target: "ver = 1", replacement: "ver = 2" }] },
+          { path: "new-mod.ts", create: "export const created = true;\n" },
+        ],
+      });
+      execFileSync(process.execPath, [mcpEntry, "--cli", "edit", "--stdin"], {
+        env,
+        input: payload,
+        encoding: "utf8",
+      });
+      assert.equal(await fs.readFile(existingFile, "utf8"), "export const ver = 2;\n");
+      assert.equal(await fs.readFile(createdFile, "utf8"), "export const created = true;\n");
+
+      // 1. checkpoints lists the batch
+      const listOut = execFileSync(process.execPath, [INSTALL_SCRIPT, "checkpoints"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(listOut, /ckpt-\d+-[0-9a-f]+/);
+      assert.match(listOut, /2 file\(s\)/);
+      assert.match(listOut, /app\.ts/);
+
+      // 2. diff --last shows saved unified diffs
+      const diffOut = execFileSync(process.execPath, [INSTALL_SCRIPT, "diff", "--last"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(diffOut, /-export const ver = 1;/);
+      assert.match(diffOut, /\+export const ver = 2;/);
+      assert.match(diffOut, /\+export const created = true;/);
+
+      // 3. undo --dry-run previews without modifying files
+      const dryOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "undo", "--last", "--dry-run"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(dryOut, /DRY RUN/);
+      assert.match(dryOut, /restore app\.ts/);
+      assert.match(dryOut, /delete new-mod\.ts/);
+      assert.equal(await fs.readFile(existingFile, "utf8"), "export const ver = 2;\n");
+
+      // 4. External modification blocks undo without --force
+      await fs.writeFile(existingFile, "export const ver = 999;\n", "utf8");
+      assert.throws(
+        () => {
+          execFileSync(process.execPath, [INSTALL_SCRIPT, "undo", "--last"], {
+            env,
+            encoding: "utf8",
+            stdio: "pipe",
+          });
+        },
+        /changed since checkpoint/,
+      );
+      assert.equal(await fs.readFile(existingFile, "utf8"), "export const ver = 999;\n");
+
+      // 5. undo --last --force restores original file and deletes newly created file
+      const undoOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "undo", "--last", "--force"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(undoOut, /restored 1 file\(s\), deleted 1 created file\(s\)/);
+      assert.equal(await fs.readFile(existingFile, "utf8"), "export const ver = 1;\n");
+      await assert.rejects(() => fs.stat(createdFile));
+    } finally {
+      await fs.rm(ckptHome, { recursive: true, force: true });
+      await fs.rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

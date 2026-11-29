@@ -2875,4 +2875,159 @@ describe("apply_edits", () => {
       await fs.rm(parentTmp, { recursive: true, force: true });
     }
   });
+
+  it("auto-recovers unique trailing-whitespace and uniform-indent mismatches while rejecting single-line or ambiguous targets", async () => {
+    const wsDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ws-recover-"));
+    try {
+      // 1. Trailing whitespace mismatch on multi-line block recovers cleanly
+      await fs.writeFile(
+        path.join(wsDir, "trailing.ts"),
+        "function alpha() {   \n  return 1;  \n}\n",
+        "utf8",
+      );
+      const trailRes = await runApplyEdits({
+        cwd: wsDir,
+        edits: [
+          {
+            path: "trailing.ts",
+            hunks: [
+              {
+                target: "function alpha() {\n  return 1;\n}",
+                replacement: "function alpha() {\n  return 2;\n}",
+              },
+            ],
+          },
+        ],
+      });
+      assert.equal(trailRes.isError, false, trailRes.text);
+      assert.match(trailRes.text, /auto-ws L1-L3/);
+      assert.equal(
+        await fs.readFile(path.join(wsDir, "trailing.ts"), "utf8"),
+        "function alpha() {\n  return 2;\n}\n",
+      );
+
+      // 2. Uniform leading-indent shift recovers and re-indents replacement to match file
+      await fs.writeFile(
+        path.join(wsDir, "indent.ts"),
+        "class Box {\n    compute() {\n        const v = 10;\n        return v;\n    }\n}\n",
+        "utf8",
+      );
+      const indentRes = await runApplyEdits({
+        cwd: wsDir,
+        edits: [
+          {
+            path: "indent.ts",
+            hunks: [
+              {
+                target: "  compute() {\n      const v = 10;\n      return v;\n  }",
+                replacement: "  compute() {\n      const v = 20;\n      return v * 2;\n  }",
+              },
+            ],
+          },
+        ],
+      });
+      assert.equal(indentRes.isError, false, indentRes.text);
+      assert.match(indentRes.text, /auto-indented L2-L5/);
+      assert.equal(
+        await fs.readFile(path.join(wsDir, "indent.ts"), "utf8"),
+        "class Box {\n    compute() {\n        const v = 20;\n        return v * 2;\n    }\n}\n",
+      );
+
+      // 3. Single-line target and ambiguous multi-line normalized targets are rejected safely
+      await fs.writeFile(
+        path.join(wsDir, "ambig.ts"),
+        "  a()\n  b()\n\n    a()\n    b()\n",
+        "utf8",
+      );
+      const singleLineRes = await runApplyEdits({
+        cwd: wsDir,
+        edits: [{ path: "ambig.ts", hunks: [{ target: "a()", replacement: "c()" }] }],
+      });
+      // Exact substring 'a()' matches twice so rejected as ambiguous; check non-exact single-line whitespace mismatch too
+      assert.equal(singleLineRes.isError, true);
+
+      const ambigMultiRes = await runApplyEdits({
+        cwd: wsDir,
+        edits: [
+          {
+            path: "ambig.ts",
+            hunks: [{ target: "a()\nb()", replacement: "x()\ny()" }],
+          },
+        ],
+      });
+      assert.equal(ambigMultiRes.isError, true);
+      assert.equal(
+        await fs.readFile(path.join(wsDir, "ambig.ts"), "utf8"),
+        "  a()\n  b()\n\n    a()\n    b()\n",
+      );
+    } finally {
+      await fs.rm(wsDir, { recursive: true, force: true });
+    }
+  });
+
+  it("emits syntax sentinel warnings for broken .json/.cjs/.js, skips ESM false positives, flags [ACTION REQUIRED], and writes checkpoints", async () => {
+    const sentinelDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-sentinel-"));
+    const ckptCacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ckpt-cache-"));
+    const prevCache = process.env.AGY_FAST_CACHE_DIR;
+    const prevCkpt = process.env.AGY_FAST_CHECKPOINTS;
+    try {
+      process.env.AGY_FAST_CACHE_DIR = ckptCacheDir;
+      delete process.env.AGY_FAST_CHECKPOINTS;
+
+      await fs.writeFile(path.join(sentinelDir, "cfg.json"), '{"ok": true}\n', "utf8");
+      await fs.writeFile(path.join(sentinelDir, "esm.js"), 'import path from "node:path";\nexport const x = 1;\n', "utf8");
+      await fs.writeFile(path.join(sentinelDir, "mod.cjs"), "module.exports = { a: 1 };\n", "utf8");
+
+      // 1. Broken JSON + broken CJS emit [syntax warning: ...] while valid ESM .js emits none; checkpoint saved
+      const res = await runApplyEdits({
+        cwd: sentinelDir,
+        edits: [
+          { path: "cfg.json", hunks: [{ target: '{"ok": true}', replacement: '{"ok": true,}' }] },
+          { path: "mod.cjs", hunks: [{ target: "{ a: 1 }", replacement: "{ a: 1" }] },
+          { path: "esm.js", hunks: [{ target: "export const x = 1;", replacement: "export const x = 2;" }] },
+        ],
+      });
+      assert.equal(res.isError, false, res.text);
+      assert.match(res.text, /cfg\.json:.*\[syntax warning:/);
+      assert.match(res.text, /mod\.cjs:.*\[syntax warning:/);
+      assert.doesNotMatch(res.text, /esm\.js:.*\[syntax warning:/);
+
+      const ckptDir = path.join(ckptCacheDir, "checkpoints");
+      const ckptFiles = (await fs.readdir(ckptDir)).filter((n) => /^ckpt-\d+-[0-9a-f]+\.json$/.test(n));
+      assert.equal(ckptFiles.length, 1);
+      const ckptData = JSON.parse(await fs.readFile(path.join(ckptDir, ckptFiles[0]!), "utf8"));
+      assert.equal(ckptData.version, 1);
+      assert.equal(ckptData.files.length, 3);
+      assert.ok(ckptData.files.every((f: { afterSha256?: string; diff?: string }) => Boolean(f.afterSha256 && f.diff)));
+
+      // 2. bestEffort partial apply prefixes [ACTION REQUIRED] on Failed heading; dryRun omits it
+      const partialRes = await runApplyEdits({
+        cwd: sentinelDir,
+        bestEffort: true,
+        edits: [
+          { path: "esm.js", hunks: [{ target: "export const x = 2;", replacement: "export const x = 3;" }] },
+          { path: "cfg.json", hunks: [{ target: "MISSING_TARGET_XYZ", replacement: "nope" }] },
+        ],
+      });
+      assert.equal(partialRes.isError, true);
+      assert.match(partialRes.text, /\[ACTION REQUIRED\] Failed \(retry all intended edits/);
+
+      // 3. Kill switch AGY_FAST_CHECKPOINTS=0 suppresses checkpoint creation
+      process.env.AGY_FAST_CHECKPOINTS = "0";
+      const beforeCount = (await fs.readdir(ckptDir)).length;
+      const noCkptRes = await runApplyEdits({
+        cwd: sentinelDir,
+        edits: [{ path: "esm.js", hunks: [{ target: "export const x = 3;", replacement: "export const x = 4;" }] }],
+      });
+      assert.equal(noCkptRes.isError, false);
+      assert.equal((await fs.readdir(ckptDir)).length, beforeCount);
+    } finally {
+      if (prevCache === undefined) delete process.env.AGY_FAST_CACHE_DIR;
+      else process.env.AGY_FAST_CACHE_DIR = prevCache;
+      if (prevCkpt === undefined) delete process.env.AGY_FAST_CHECKPOINTS;
+      else process.env.AGY_FAST_CHECKPOINTS = prevCkpt;
+      await fs.rm(sentinelDir, { recursive: true, force: true });
+      await fs.rm(ckptCacheDir, { recursive: true, force: true });
+    }
+  });
 });
