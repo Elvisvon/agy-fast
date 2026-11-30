@@ -2155,4 +2155,56 @@ describe("batch_search", () => {
       await fs.rm(nonGitDir, { recursive: true, force: true });
     }
   });
+
+  it("excludes lockfile noise by default on text/regex/symbol searches while allowing explicit lockfile path or glob (rg + Node parity)", async () => {
+    const lockDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-lock-filter-"));
+    try {
+      await fs.mkdir(path.join(lockDir, "src"), { recursive: true });
+      await fs.writeFile(path.join(lockDir, "src", "version.ts"), 'export const APP_VER = "2.0.1";\n', "utf8");
+      await fs.writeFile(path.join(lockDir, "package.json"), '{"name":"demo","version":"2.0.1"}\n', "utf8");
+      await fs.writeFile(path.join(lockDir, "package-lock.json"), '{"version":"2.0.1","packages":{"a":{"version":"2.0.1"}}}\n', "utf8");
+      await fs.writeFile(path.join(lockDir, "pnpm-lock.yaml"), "packages:\n  foo@2.0.1:\n    version: 2.0.1\n", "utf8");
+      await fs.writeFile(path.join(lockDir, "Cargo.lock"), 'name = "demo"\nversion = "2.0.1"\n', "utf8");
+
+      for (const forceNodeFallback of [false, true]) {
+        // 1. Broad search skips lockfiles automatically, keeping src/version.ts & package.json
+        const broad = await runBatchSearch(
+          { cwd: lockDir, queries: [{ type: "text", pattern: "2.0.1" }] },
+          { forceNodeFallback },
+        );
+        assert.equal(broad.isError, false);
+        assert.match(broad.text, /src\/version\.ts/);
+        assert.match(broad.text, /package\.json/);
+        assert.doesNotMatch(broad.text, /package-lock\.json|pnpm-lock\.yaml|Cargo\.lock/);
+
+        // 2. Generic *.json glob still excludes package-lock.json
+        const jsonGlob = await runBatchSearch(
+          { cwd: lockDir, queries: [{ type: "text", pattern: "2.0.1", glob: "*.json" }] },
+          { forceNodeFallback },
+        );
+        assert.match(jsonGlob.text, /package\.json/);
+        assert.doesNotMatch(jsonGlob.text, /package-lock\.json/);
+
+        // 3. Explicit path or lockfile-targeting glob DOES search lockfiles
+        const explicit = await runBatchSearch(
+          {
+            cwd: lockDir,
+            queries: [
+              { type: "text", pattern: "2.0.1", path: "pnpm-lock.yaml" },
+              { type: "text", pattern: "2.0.1", glob: "*lock*" },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(explicit.isError, false);
+        const secs = explicit.text.split("\n\n");
+        assert.match(secs[0]!, /pnpm-lock\.yaml/);
+        assert.match(secs[1]!, /package-lock\.json/);
+        assert.match(secs[1]!, /pnpm-lock\.yaml/);
+        assert.match(secs[1]!, /Cargo\.lock/);
+      }
+    } finally {
+      await fs.rm(lockDir, { recursive: true, force: true });
+    }
+  });
 });

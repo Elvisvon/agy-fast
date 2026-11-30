@@ -1474,6 +1474,27 @@ describe("session-start hook", () => {
       const plainSnap = await buildWorkspaceSnapshot(plainNoManifestDir);
       assert.ok(plainSnap);
       assert.doesNotMatch(plainSnap, /^Env:/m);
+
+      // 4. Monorepo without root lockfile surfaces 1-level subproject Env cues (e.g. v2(pnpm, vitest))
+      const monoDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-env-mono-"));
+      try {
+        await fs.mkdir(path.join(monoDir, "v2"), { recursive: true });
+        await fs.mkdir(path.join(monoDir, "web"), { recursive: true });
+        await fs.writeFile(path.join(monoDir, "v2", "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n", "utf8");
+        await fs.writeFile(path.join(monoDir, "v2", "vitest.config.ts"), "export default {};\n", "utf8");
+        await fs.writeFile(
+          path.join(monoDir, "web", "package.json"),
+          JSON.stringify({ name: "demo-web", scripts: { test: "node --test" } }),
+          "utf8",
+        );
+        await fs.writeFile(path.join(monoDir, "web", "package-lock.json"), "{}\n", "utf8");
+        const monoSnap = await buildWorkspaceSnapshot(monoDir);
+        assert.ok(monoSnap);
+        assert.ok(Buffer.byteLength(monoSnap, "utf8") <= 1500);
+        assert.match(monoSnap, /^Env: v2\(pnpm, vitest\) \| web\(npm, node:test\)$/m);
+      } finally {
+        await fs.rm(monoDir, { recursive: true, force: true });
+      }
     } finally {
       await fs.rm(pnpmDir, { recursive: true, force: true });
       await fs.rm(pnpmOverflowDir, { recursive: true, force: true });

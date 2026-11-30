@@ -572,6 +572,26 @@ interface FileMatches {
   count?: number;
 }
 
+const DEFAULT_LOCKFILE_EXCLUDES = [
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+  "Cargo.lock",
+  "uv.lock",
+  "poetry.lock",
+  "composer.lock",
+  "Gemfile.lock",
+  "Podfile.lock",
+] as const;
+
+const DEFAULT_LOCKFILE_SET = new Set<string>(DEFAULT_LOCKFILE_EXCLUDES);
+
+function globTargetsLockfiles(glob: string): boolean {
+  return /(?:lock(?:\.|file|b|\b)|-lock)/i.test(glob);
+}
+
 async function runTextOrRegexWithRg(
   query: SearchQuery,
   searchRoot: string,
@@ -670,6 +690,11 @@ async function runTextOrRegexWithRg(
       !(positiveGlob && globTargetsDir(positiveGlob, dir))
     ) {
       args.push(`--glob=!**/${dir}/**`);
+    }
+  }
+  if (!isFileTarget && !(positiveGlob && globTargetsLockfiles(positiveGlob))) {
+    for (const lockfile of DEFAULT_LOCKFILE_EXCLUDES) {
+      args.push(`--glob=!${lockfile}`);
     }
   }
 
@@ -1096,8 +1121,13 @@ async function runTextOrRegexWithNode(
   const globNegated = Boolean(query.glob && query.glob.startsWith("!"));
   const rawGlob = query.glob ? (globNegated ? query.glob.slice(1) : query.glob) : null;
   const globRegex = rawGlob ? globToRegExp(rawGlob) : null;
-  const globMatchesFile = (relPosix: string): boolean => {
+  const excludeLockfiles = !(rawGlob && !globNegated && globTargetsLockfiles(rawGlob));
+  const globMatchesFile = (relPosix: string, isSingleFileTarget = false): boolean => {
     if (!matchesType(relPosix)) return false;
+    if (!isSingleFileTarget && excludeLockfiles) {
+      const base = relPosix.split("/").pop() ?? relPosix;
+      if (DEFAULT_LOCKFILE_SET.has(base)) return false;
+    }
     if (!globRegex) return true;
     let matched = globRegex.test(relPosix);
     // Also match basename when pattern has no slash (like '*.ts' or '!*.ts')
@@ -1115,7 +1145,7 @@ async function runTextOrRegexWithNode(
   if (stat.isFile()) {
     const relPosix =
       toPosixPath(path.relative(baseCwd, searchRoot)) || path.basename(searchRoot);
-    targetFiles = globMatchesFile(relPosix)
+    targetFiles = globMatchesFile(relPosix, true)
       ? [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }]
       : [];
   } else {

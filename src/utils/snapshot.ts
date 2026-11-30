@@ -950,30 +950,77 @@ function detectPkgTestRunner(pkg: {
   return undefined;
 }
 
+function detectPackageManagers(knownFiles: Set<string> | undefined): string[] {
+  const managers: string[] = [];
+  if (!knownFiles) return managers;
+  if (knownFiles.has("pnpm-lock.yaml")) {
+    managers.push("pnpm");
+  } else if (knownFiles.has("bun.lockb") || knownFiles.has("bun.lock")) {
+    managers.push("bun");
+  } else if (knownFiles.has("yarn.lock")) {
+    managers.push("yarn");
+  } else if (knownFiles.has("package-lock.json")) {
+    managers.push("npm");
+  }
+  if (knownFiles.has("uv.lock")) {
+    managers.push("uv");
+  } else if (knownFiles.has("poetry.lock")) {
+    managers.push("poetry");
+  }
+  return managers;
+}
+
+function detectTestRunnersFromFiles(
+  knownFiles: Set<string> | undefined,
+  meta: RootManifestMeta,
+): string[] {
+  const runners: string[] = [];
+  const add = (r: string | undefined) => {
+    if (r && !runners.includes(r)) runners.push(r);
+  };
+  add(meta.pkgTestRunner);
+  if (knownFiles) {
+    if (
+      knownFiles.has("vitest.config.ts") ||
+      knownFiles.has("vitest.config.mts") ||
+      knownFiles.has("vitest.config.js") ||
+      knownFiles.has("vitest.config.mjs")
+    ) {
+      add("vitest");
+    }
+    if (
+      knownFiles.has("jest.config.ts") ||
+      knownFiles.has("jest.config.js") ||
+      knownFiles.has("jest.config.mjs") ||
+      knownFiles.has("jest.config.cjs")
+    ) {
+      add("jest");
+    }
+    if (knownFiles.has("pytest.ini")) {
+      add("pytest");
+    }
+  }
+  if (meta.pyprojectHasPytest) {
+    add("pytest");
+  }
+  return runners;
+}
+
+interface SubprojectEnvCue {
+  name: string;
+  managers: string[];
+  testRunners: string[];
+  pkgType?: "ESM" | "CJS";
+}
+
 function formatEnvAnchor(
   rootKnownFiles: Set<string> | undefined,
   rootMeta: RootManifestMeta,
+  subCues: SubprojectEnvCue[] = [],
 ): string | null {
   const parts: string[] = [];
 
-  const managers: string[] = [];
-  if (rootKnownFiles) {
-    if (rootKnownFiles.has("pnpm-lock.yaml")) {
-      managers.push("pnpm");
-    } else if (rootKnownFiles.has("bun.lockb") || rootKnownFiles.has("bun.lock")) {
-      managers.push("bun");
-    } else if (rootKnownFiles.has("yarn.lock")) {
-      managers.push("yarn");
-    } else if (rootKnownFiles.has("package-lock.json")) {
-      managers.push("npm");
-    }
-
-    if (rootKnownFiles.has("uv.lock")) {
-      managers.push("uv");
-    } else if (rootKnownFiles.has("poetry.lock")) {
-      managers.push("poetry");
-    }
-  }
+  const managers = detectPackageManagers(rootKnownFiles);
   if (managers.length > 0) {
     parts.push(managers.join(", "));
   }
@@ -982,16 +1029,7 @@ function formatEnvAnchor(
     parts.push(rootMeta.pkgType);
   }
 
-  const testRunners: string[] = [];
-  if (rootMeta.pkgTestRunner) {
-    testRunners.push(rootMeta.pkgTestRunner);
-  }
-  if (
-    (rootMeta.pyprojectHasPytest || rootKnownFiles?.has("pytest.ini")) &&
-    !testRunners.includes("pytest")
-  ) {
-    testRunners.push("pytest");
-  }
+  const testRunners = detectTestRunnersFromFiles(rootKnownFiles, rootMeta);
   if (testRunners.length > 0) {
     parts.push(`test: ${testRunners.join(", ")}`);
   }
@@ -1005,7 +1043,29 @@ function formatEnvAnchor(
     ).slice(0, 3);
   }
 
-  if (parts.length === 0 && missingVerifyScripts.length === 0) {
+  // When root lacks package manager / test runner cues (common in monorepos like v2/, web/, desktop/),
+  // surface compact 1-level subproject cues (e.g. `v2(pnpm, vitest)`).
+  const subParts: string[] = [];
+  if (managers.length === 0 || testRunners.length === 0) {
+    for (const cue of subCues) {
+      const tokens: string[] = [];
+      for (const m of cue.managers) {
+        if (!tokens.includes(m)) tokens.push(m);
+      }
+      for (const t of cue.testRunners) {
+        if (!tokens.includes(t)) tokens.push(t);
+      }
+      if (tokens.length === 0 && cue.pkgType) {
+        tokens.push(cue.pkgType);
+      }
+      if (tokens.length > 0) {
+        subParts.push(`${cue.name}(${tokens.slice(0, 2).join(", ")})`);
+      }
+      if (subParts.length >= 3) break;
+    }
+  }
+
+  if (parts.length === 0 && missingVerifyScripts.length === 0 && subParts.length === 0) {
     return null;
   }
 
@@ -1023,6 +1083,9 @@ function formatEnvAnchor(
 
   for (const part of parts) {
     tryAppend(part);
+  }
+  for (const subPart of subParts) {
+    tryAppend(subPart);
   }
   if (missingVerifyScripts.length > 0) {
     for (let take = missingVerifyScripts.length; take >= 1; take--) {
@@ -1214,8 +1277,9 @@ async function getProjectAndEnvSummary(
   );
   const rootHints = rootRes.ok ? [...rootRes.value].sort() : [];
   const subHints: string[] = [];
+  const subCues: SubprojectEnvCue[] = [];
 
-  // Also inspect 1-level child subproject directories (e.g. server/, web/, desktop/, SourcingAgent/),
+  // Also inspect 1-level child subproject directories (e.g. server/, web/, desktop/, v2/),
   // but never treat $HOME or a filesystem root as a monorepo (avoids up to 64 wasted manifest probes).
   if (!isHomeRoot && performance.now() < deadlineMs && topRes.ok) {
     const subdirs = topRes.value
@@ -1236,12 +1300,31 @@ async function getProjectAndEnvSummary(
           const idx = nextIdx++;
           if (idx >= subdirs.length || performance.now() >= deadlineMs) break;
           const d = subdirs[idx]!;
+          const subDirPath = path.join(workspaceDir, d.name);
+          const subDirRead = await raceWithDeadline(
+            fs.readdir(subDirPath, { withFileTypes: true }),
+            deadlineMs,
+          );
+          const subKnownFiles = subDirRead.ok
+            ? new Set(subDirRead.value.filter((e) => !e.isDirectory()).map((e) => e.name))
+            : undefined;
+          const subMeta: RootManifestMeta = {};
           const res = await raceWithDeadline(
-            detectManifestsInDir(path.join(workspaceDir, d.name), `${d.name}/`),
+            detectManifestsInDir(subDirPath, `${d.name}/`, subKnownFiles, subMeta),
             deadlineMs,
           );
           if (res.ok) {
             subHints.push(...res.value);
+          }
+          const subManagers = detectPackageManagers(subKnownFiles);
+          const subRunners = detectTestRunnersFromFiles(subKnownFiles, subMeta);
+          if (subManagers.length > 0 || subRunners.length > 0 || subMeta.pkgType) {
+            subCues.push({
+              name: d.name,
+              managers: subManagers,
+              testRunners: subRunners,
+              pkgType: subMeta.pkgType,
+            });
           }
         }
       }),
@@ -1249,12 +1332,15 @@ async function getProjectAndEnvSummary(
   }
 
   subHints.sort();
+  subCues.sort((a, b) => a.name.localeCompare(b.name));
   const allHints = [...rootHints, ...subHints];
   const projectSummary =
     allHints.length > 0
       ? `Project:\n${allHints.slice(0, 6).map((h) => `  - ${h}`).join("\n")}`
       : null;
-  const envSummary = isHomeRoot ? null : formatEnvAnchor(rootKnownFiles, rootMeta);
+  const envSummary = isHomeRoot
+    ? null
+    : formatEnvAnchor(rootKnownFiles, rootMeta, subCues);
   return { projectSummary, envSummary };
 }
 
