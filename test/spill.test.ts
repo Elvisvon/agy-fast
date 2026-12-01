@@ -195,6 +195,24 @@ describe("spill-on-overflow (Issue #80)", () => {
         assert.match(raw, /中文尾部汇总✅_CJK_TAIL/);
       }
       assert.equal((await listSpillFiles(cacheDir)).length, 4);
+
+      // 5. All-pass compact run_checks with verbose >300-char passing lines does NOT spill raw stdout
+      const verbosePassCmd = await writeScript("verbose-pass.mjs", [
+        "console.warn('OpenJDK 64-Bit Server VM warning: ' + 'verbose-banner-'.repeat(40));",
+        "for (let i = 0; i < 120; i++) console.log('PASS_NOISE_LINE_' + i + '_' + 'x'.repeat(60));",
+        "console.log('Tests run: 42, Failures: 0, Errors: 0, Skipped: 0');",
+      ]);
+      const compactAllPass = await runChecks({
+        outputMode: "compact",
+        commands: [
+          { name: "pass-a", command: verbosePassCmd },
+          { name: "pass-b", command: verbosePassCmd },
+        ],
+      });
+      assert.equal(compactAllPass.isError, false);
+      assert.match(compactAllPass.text, /Checks: 2\/2 passed/);
+      assert.equal(extractSpillPath(compactAllPass.text), null, `Unexpected spill on all-pass compact:\n${compactAllPass.text}`);
+      assert.equal((await listSpillFiles(cacheDir)).length, 4);
     });
   });
 

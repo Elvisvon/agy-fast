@@ -70,7 +70,7 @@ export interface BatchSearchInput {
   maxChars?: number;
 }
 
-export const MAX_CONTEXT_LINES = 10;
+export const MAX_CONTEXT_LINES = 20;
 const DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS = 60_000;
 const DEFAULT_WALK_TIMEOUT_MS = 12_000;
 const DEFAULT_WALK_MAX_DIRS = 20_000;
@@ -107,6 +107,7 @@ const READONLY_GIT_SUBCOMMANDS = new Set([
   "branch",
   "rev-parse",
   "ls-files",
+  "ls-tree",
   "blame",
   "shortlog",
   "describe",

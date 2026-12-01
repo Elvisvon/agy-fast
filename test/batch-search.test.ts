@@ -1605,12 +1605,19 @@ describe("batch_search", () => {
       assert.equal(nodeCapRes.isError, false);
       assert.match(nodeCapRes.text, /scan budget reached/);
 
-      // 4. contextLines: 10 works in both rg and Node fallback (no longer clamped at 5)
+      // 4. contextLines up to 20 works in both rg and Node fallback
+      const ctx20Lines = Array.from({ length: 45 }, (_, idx) =>
+        idx === 22 ? "const CONTEXT20_TARGET_LINE = true;" : `// ctx20 line ${idx + 1}`,
+      );
+      await fs.writeFile(path.join(budgetDir, "ctx20.ts"), `${ctx20Lines.join("\n")}\n`, "utf8");
       for (const forceNodeFallback of [false, true]) {
         const ctxRes = await runBatchSearch(
           {
             cwd: budgetDir,
-            queries: [{ type: "text", pattern: "CONTEXT_TARGET_LINE", path: "ctx.ts", contextLines: 10 }],
+            queries: [
+              { type: "text", pattern: "CONTEXT_TARGET_LINE", path: "ctx.ts", contextLines: 10 },
+              { type: "text", pattern: "CONTEXT20_TARGET_LINE", path: "ctx20.ts", contextLines: 20 },
+            ],
           },
           { forceNodeFallback },
         );
@@ -1618,6 +1625,9 @@ describe("batch_search", () => {
         assert.match(ctxRes.text, /3- \/\/ line 3/);
         assert.match(ctxRes.text, /13: const CONTEXT_TARGET_LINE = true;/);
         assert.match(ctxRes.text, /23- \/\/ line 23/);
+        assert.match(ctxRes.text, /3- \/\/ ctx20 line 3/);
+        assert.match(ctxRes.text, /23: const CONTEXT20_TARGET_LINE = true;/);
+        assert.match(ctxRes.text, /43- \/\/ ctx20 line 43/);
       }
 
       // 5. walkFiles timeoutMs stops cleanly without throwing and marks timedOut + truncated
@@ -2206,5 +2216,16 @@ describe("batch_search", () => {
     } finally {
       await fs.rm(lockDir, { recursive: true, force: true });
     }
+  });
+
+  it("allows read-only git ls-tree queries while blocking forbidden global flags", () => {
+    assert.deepEqual(
+      validateReadonlyGitArgs("ls-tree -r --name-only HEAD -- src/"),
+      ["--no-pager", "ls-tree", "-r", "--name-only", "HEAD", "--", "src/"],
+    );
+    assert.throws(
+      () => validateReadonlyGitArgs("ls-tree -c core.pager=cat HEAD"),
+      /not allowed/,
+    );
   });
 });

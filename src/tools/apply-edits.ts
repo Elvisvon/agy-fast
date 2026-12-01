@@ -179,30 +179,76 @@ const EXPORT_DECL_RE_GO = /^(?:func\s+(?:\([^)]+\)\s+)?|type\s+)([A-Z][A-Za-z0-9
 const EXPORT_DECL_RE_RS =
   /^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type)\s+([A-Za-z_][A-Za-z0-9_]*)/;
 
+type ExportLangFamily = "tsjs" | "py" | "go" | "rs";
+
+const EXPORT_IMPACT_LANG_EXTS: Record<ExportLangFamily, readonly string[]> = {
+  tsjs: [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".astro"],
+  py: [".py", ".pyi"],
+  go: [".go"],
+  rs: [".rs"],
+};
+
+const EXPORT_IMPACT_LOCKFILES = new Set([
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+  "cargo.lock",
+  "uv.lock",
+  "poetry.lock",
+  "composer.lock",
+  "gemfile.lock",
+  "podfile.lock",
+]);
+
+// Ultra-generic exported identifiers that match unrelated prose/fields across repos.
+const NOISY_EXPORT_SYMBOLS = new Set([
+  "default", "index", "main", "init", "run", "get", "set", "put", "post",
+  "delete", "patch", "head", "request", "response", "options", "props",
+  "state", "data", "value", "type", "name", "key", "item", "list", "map",
+  "error", "result", "status", "handler", "app", "api", "render", "update",
+  "create", "load", "save", "close", "open", "start", "stop", "reset",
+  "check", "parse", "format", "test", "mock", "debug", "log", "info", "warn",
+]);
+
 const RADAR_TIMEOUT_MS = 80;
-const RADAR_RG_BASE_ARGS = [
-  "-l", "--fixed-strings", "--no-messages", "--color", "never", "--max-filesize", "512K",
-  "-g", "!.git", "-g", "!node_modules", "-g", "!dist", "-g", "!build", "-g", "!.tmp",
+const RADAR_RG_EXCLUDE_ARGS = [
+  "-g", "!.git", "-g", "!.git/**",
+  "-g", "!node_modules", "-g", "!node_modules/**",
+  "-g", "!dist", "-g", "!dist/**",
+  "-g", "!build", "-g", "!build/**",
+  "-g", "!.tmp", "-g", "!.tmp/**",
 ];
 let radarRgMissingPath: string | null = null;
 
-function getExportDeclRegex(relPath: string): RegExp | null {
+function getExportDeclSpec(relPath: string): { re: RegExp; lang: ExportLangFamily } | null {
   const ext = path.extname(relPath).toLowerCase();
-  if (/^\.(?:[cm]?[tj]s|[tj]sx)$/.test(ext)) return EXPORT_DECL_RE_TS_JS;
-  if (ext === ".py" || ext === ".pyi") return EXPORT_DECL_RE_PY;
-  if (ext === ".go") return EXPORT_DECL_RE_GO;
-  if (ext === ".rs") return EXPORT_DECL_RE_RS;
+  if (/^\.(?:[cm]?[tj]s|[tj]sx)$/.test(ext)) return { re: EXPORT_DECL_RE_TS_JS, lang: "tsjs" };
+  if (ext === ".py" || ext === ".pyi") return { re: EXPORT_DECL_RE_PY, lang: "py" };
+  if (ext === ".go") return { re: EXPORT_DECL_RE_GO, lang: "go" };
+  if (ext === ".rs") return { re: EXPORT_DECL_RE_RS, lang: "rs" };
   return null;
 }
 
-function collectChangedExportedSymbols(plans: PlannedWrite[]): string[] {
+function isAllowedImpactFile(relPath: string, allowedExts: Set<string>): boolean {
+  const base = path.posix.basename(relPath).toLowerCase();
+  if (!base || EXPORT_IMPACT_LOCKFILES.has(base)) return false;
+  const ext = path.posix.extname(base);
+  return ext.length > 0 && allowedExts.has(ext);
+}
+
+function collectChangedExportedSymbols(
+  plans: PlannedWrite[],
+): { symbols: string[]; allowedExts: Set<string> } {
   const symbols: string[] = [];
+  const allowedExts = new Set<string>();
   const seen = new Set<string>();
   for (const plan of plans) {
     if (symbols.length >= 3) break;
     if (!plan.existed || plan.created || plan.isNoOp || !plan.originalBuffer) continue;
-    const declRe = getExportDeclRegex(plan.relPath);
-    if (!declRe) continue;
+    const spec = getExportDeclSpec(plan.relPath);
+    if (!spec) continue;
 
     const oldBuf = hasUtf8Bom(plan.originalBuffer) ? plan.originalBuffer.subarray(3) : plan.originalBuffer;
     const oldNorm = oldBuf.toString("utf8").replace(/\r\n/g, "\n");
@@ -223,7 +269,7 @@ function collectChangedExportedSymbols(plans: PlannedWrite[]): string[] {
     let newCounts: Map<string, number> | null = null;
     for (let i = prefix; i < oldEnd; i++) {
       const oldLine = oldLines[i]!;
-      const m = declRe.exec(oldLine);
+      const m = spec.re.exec(oldLine);
       if (!m) continue;
       if (!newCounts) {
         newCounts = new Map();
@@ -238,14 +284,16 @@ function collectChangedExportedSymbols(plans: PlannedWrite[]): string[] {
         continue;
       }
       const sym = m[1]!;
+      if (sym.length < 3 || NOISY_EXPORT_SYMBOLS.has(sym.toLowerCase())) continue;
       if (!seen.has(sym)) {
         seen.add(sym);
         symbols.push(sym);
+        for (const ext of EXPORT_IMPACT_LANG_EXTS[spec.lang]) allowedExts.add(ext);
         if (symbols.length >= 3) break;
       }
     }
   }
-  return symbols;
+  return { symbols, allowedExts };
 }
 
 const normRelMatch = (s: string): string => toPosixPath(s.trim()).replace(/^\.\//, "");
@@ -254,10 +302,16 @@ const fsKey = (p: string): string => (process.platform === "win32" ? p.toLowerCa
 function scanSymbolsWithRg(
   cwd: string,
   symbols: string[],
+  allowedExts: Set<string>,
   timeoutMs: number,
 ): Promise<{ status: "ok"; files: string[] } | { status: "timeout" | "unavailable" }> {
   return new Promise((resolve) => {
-    const args = [...RADAR_RG_BASE_ARGS];
+    // Positive extension globs MUST precede negative directory excludes in ripgrep.
+    const args = [
+      "-l", "--fixed-strings", "--no-messages", "--color", "never", "--max-filesize", "512K",
+    ];
+    for (const ext of allowedExts) args.push("-g", `*${ext}`);
+    args.push(...RADAR_RG_EXCLUDE_ARGS);
     if (symbols.every((s) => /^\w+$/.test(s))) args.push("-w");
     for (const sym of symbols) args.push("-e", sym);
     args.push("--", ".");
@@ -311,6 +365,7 @@ function scanSymbolsWithRg(
 async function scanSymbolsNodeFallback(
   cwd: string,
   symbols: string[],
+  allowedExts: Set<string>,
   editedRelKeys: Set<string>,
   deadline: number,
 ): Promise<string[]> {
@@ -335,7 +390,7 @@ async function scanSymbolsNodeFallback(
       }
       if (!entry.isFile()) continue;
       const rel = cur.relDir ? `${cur.relDir}/${name}` : name;
-      if (editedRelKeys.has(fsKey(rel))) continue;
+      if (editedRelKeys.has(fsKey(rel)) || !isAllowedImpactFile(rel, allowedExts)) continue;
       scanned++;
       try {
         const absFile = path.join(cur.absDir, name);
@@ -359,8 +414,8 @@ async function buildExportImpactHint(
   canonicalBaseCwd: string,
 ): Promise<string | null> {
   try {
-    const symbols = collectChangedExportedSymbols(plans);
-    if (symbols.length === 0) return null;
+    const { symbols, allowedExts } = collectChangedExportedSymbols(plans);
+    if (symbols.length === 0 || allowedExts.size === 0) return null;
 
     const editedRelKeys = new Set<string>();
     const editedAbsKeys = new Set<string>();
@@ -375,19 +430,19 @@ async function buildExportImpactHint(
     const skipRg = radarRgMissingPath !== null && radarRgMissingPath === (process.env.PATH ?? "");
     let rawFiles: string[] | null = null;
     if (!skipRg) {
-      const rgRes = await scanSymbolsWithRg(baseCwd, symbols, RADAR_TIMEOUT_MS);
+      const rgRes = await scanSymbolsWithRg(baseCwd, symbols, allowedExts, RADAR_TIMEOUT_MS);
       if (rgRes.status === "timeout") return null;
       if (rgRes.status === "ok") rawFiles = rgRes.files;
     }
     if (rawFiles === null) {
       if (deadline - Date.now() <= 2) return null;
-      rawFiles = await scanSymbolsNodeFallback(baseCwd, symbols, editedRelKeys, deadline);
+      rawFiles = await scanSymbolsNodeFallback(baseCwd, symbols, allowedExts, editedRelKeys, deadline);
     }
 
     const otherSet = new Set<string>();
     for (const rel of rawFiles) {
       const clean = normRelMatch(rel);
-      if (!clean || editedRelKeys.has(fsKey(clean))) continue;
+      if (!clean || !isAllowedImpactFile(clean, allowedExts) || editedRelKeys.has(fsKey(clean))) continue;
       if (
         editedAbsKeys.has(fsKey(path.resolve(baseCwd, clean))) ||
         editedAbsKeys.has(fsKey(path.resolve(canonicalBaseCwd, clean)))

@@ -728,7 +728,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "batch_search",
       description:
-        "Parallel search: text, regex, symbol (def-first), related (imports/tests/git co-change), fuzzy, glob (*/{a,b}, no |), read-only git. enclosing expands symbol block. Absolute cwd if no roots/list. path rel/abs; glob/fileType filter; multiline spans lines. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=8500 (8800B max); glob sortBy=path.",
+        "Parallel search: text, regex, symbol (def-first), related (imports/tests/git co-change), fuzzy, glob (*/{a,b}, no |), read-only git. enclosing=true expands fn/class (prefer over high contextLines). Absolute cwd if no roots/list. path rel/abs; glob/fileType; multiline spans lines. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=8500 (8800B max); glob sortBy=path.",
       inputSchema: {
         type: "object",
         properties: {
@@ -755,7 +755,7 @@ export function createAgyFastServer(
                 fileType: { type: "string" },
                 sortBy: { type: "string", enum: ["path", "mtime"] },
                 caseSensitive: { type: "boolean" },
-                contextLines: { type: "integer", minimum: 0, maximum: 10 },
+                contextLines: { type: "integer", minimum: 0, maximum: 20 },
                 maxResults: { type: "integer", minimum: 1, maximum: 200 },
                 enclosing: { type: "boolean" },
               },

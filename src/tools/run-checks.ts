@@ -566,7 +566,8 @@ export async function runChecks(
       }
 
       for (const p of passEntries) {
-        if (p.truncated) truncated = true;
+        // Compact mode intentionally condenses passing commands to 1-line summaries (<=300 chars);
+        // do not mark the whole call truncated or spill raw passing stdout on all-pass runs.
         blocks[p.index] = p.fullBlock;
         passChars += p.fullBlock.length;
         passBytes += Buffer.byteLength(p.fullBlock, "utf8");

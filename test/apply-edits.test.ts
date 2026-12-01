@@ -3222,6 +3222,56 @@ describe("apply_edits", () => {
         fallbackRes.text,
         /Impact hint: exported 'FetchUser' changed — also referenced in 1 other file\(s\): pkg\/main\.go/,
       );
+
+      // 8. Scopes to matching language family (excludes docs, lockfiles, and unrelated languages) and ignores ultra-generic export names
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      await fs.mkdir(path.join(radarDir, "desktop"), { recursive: true });
+      await fs.writeFile(path.join(radarDir, "README.md"), "Docs mention computeDiscount and request everywhere.\n", "utf8");
+      await fs.writeFile(path.join(radarDir, "package-lock.json"), '{"name":"computeDiscount","request":true}\n', "utf8");
+      await fs.writeFile(path.join(radarDir, "desktop", "helper.swift"), "let computeDiscount = request()\n", "utf8");
+      await fs.writeFile(path.join(radarDir, "src", "api.ts"), "export function request(url: string) { return url; }\n", "utf8");
+      await fs.writeFile(path.join(radarDir, "src", "caller.ts"), "import { request } from './api'; request('/ok');\n", "utf8");
+
+      for (const pathOverride of [prevPath, ""]) {
+        if (pathOverride === undefined) delete process.env.PATH;
+        else process.env.PATH = pathOverride;
+        const scopedRes = await runApplyEdits({
+          cwd: radarDir,
+          edits: [
+            {
+              path: "src/math.ts",
+              hunks: [
+                {
+                  target: pathOverride === ""
+                    ? "export function computeDiscount(price: number, rate: number, tax: number): number {"
+                    : "export function computeDiscount(price: number, rate: number): number {",
+                  replacement: pathOverride === ""
+                    ? "export function computeDiscount(price: number, rate: number, tax: number, cap: number): number {"
+                    : "export function computeDiscount(price: number, rate: number, tax: number): number {",
+                },
+              ],
+            },
+          ],
+        });
+        assert.equal(scopedRes.isError, false, scopedRes.text);
+        assert.match(scopedRes.text, /Impact hint: exported 'computeDiscount' changed — also referenced in 6 other file\(s\):/);
+        assert.doesNotMatch(scopedRes.text, /README\.md|package-lock\.json|helper\.swift/);
+      }
+
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      const noisySymRes = await runApplyEdits({
+        cwd: radarDir,
+        edits: [
+          {
+            path: "src/api.ts",
+            hunks: [{ target: "export function request(url: string)", replacement: "export function request(url: string, opts?: unknown)" }],
+          },
+        ],
+      });
+      assert.equal(noisySymRes.isError, false, noisySymRes.text);
+      assert.doesNotMatch(noisySymRes.text, /Impact hint:/);
     } finally {
       if (prevPath === undefined) delete process.env.PATH;
       else process.env.PATH = prevPath;

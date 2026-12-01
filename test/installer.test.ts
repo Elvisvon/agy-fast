@@ -947,7 +947,7 @@ describe("installer", () => {
         { env, encoding: "utf8" },
       );
       assert.match(subsetRulesOut, /`batch_search`/);
-      assert.match(subsetRulesOut, /contextLines.*0\.\.10/);
+      assert.match(subsetRulesOut, /contextLines.*0\.\.20/);
       assert.match(subsetRulesOut, /150/);
       assert.match(subsetRulesOut, /--cli <search\|outline\|check>/);
       assert.doesNotMatch(subsetRulesOut, /`apply_edits`/);
