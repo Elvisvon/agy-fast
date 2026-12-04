@@ -603,4 +603,121 @@ describe("agy-fast --cli direct runner", () => {
     assert.match(unknownSlice.stderr, /Unknown option '--definitely-unknown' for 'read_slices'\. Valid flags:/);
     assert.doesNotMatch(unknownSlice.stderr, /Pass .* instead|Use --outline/);
   });
+
+  it("rejects duplicate --path per query scope, --regex --pattern mix-ups, and emits grep/rg hints", async () => {
+    const modA = path.join(tmpDir, "guard-a");
+    const modB = path.join(tmpDir, "guard-b");
+    await fs.mkdir(modA, { recursive: true });
+    await fs.mkdir(modB, { recursive: true });
+    await fs.writeFile(
+      path.join(modA, "file.ts"),
+      "export const onlyA = 'GUARD_A';\nexport const patFlag = '--pattern';\n",
+      "utf8",
+    );
+    await fs.writeFile(path.join(modB, "file.ts"), "export const onlyB = 'GUARD_B';\n", "utf8");
+
+    // 1. Leading duplicate --path in the same query scope fails fast
+    const dupLead = await runCliSubprocess(
+      ["search", "--path", "guard-a", "--path", "guard-b", "--text", "GUARD_A"],
+      { cwd: tmpDir },
+    );
+    assert.equal(dupLead.code, 1);
+    assert.match(dupLead.stderr, /Cannot pass '--path' more than once in the same query scope/);
+    assert.match(dupLead.stderr, /guard-a/);
+    assert.match(dupLead.stderr, /guard-b/);
+
+    // 2. Trailing duplicate --path (including -p / --paths / --path=) fails fast
+    const dupTrail = await runCliSubprocess(
+      ["search", "GUARD_A", "--path", "guard-a", "-p", "guard-b"],
+      { cwd: tmpDir },
+    );
+    assert.equal(dupTrail.code, 1);
+    assert.match(dupTrail.stderr, /Cannot pass '-p' more than once in the same query scope/);
+
+    const dupPathsEq = await runCliSubprocess(
+      ["search", "--paths=guard-a", "--path=guard-b", "--text", "GUARD_A"],
+      { cwd: tmpDir },
+    );
+    assert.equal(dupPathsEq.code, 1);
+    assert.match(dupPathsEq.stderr, /Cannot pass '--path' more than once in the same query scope/);
+
+    // 3. Distinct per-query --path and single trailing --path still succeed
+    const perQuery = await runCliSubprocess(
+      ["search", "--path", "guard-a", "--text", "GUARD_A", "--path", "guard-b", "--text", "GUARD_B"],
+      { cwd: tmpDir },
+    );
+    assert.equal(perQuery.code, 0, perQuery.stderr);
+    assert.match(perQuery.stdout, /Query 1 \[text\] GUARD_A \(in guard-a\)/);
+    assert.match(perQuery.stdout, /Query 2 \[text\] GUARD_B \(in guard-b\)/);
+
+    const trailingSingle = await runCliSubprocess(
+      ["search", "--text", "add", "--text", "greet", "--path", "src"],
+      { cwd: tmpDir },
+    );
+    assert.equal(trailingSingle.code, 0, trailingSingle.stderr);
+    assert.match(trailingSingle.stdout, /Query 1 \[text\] add \(in src\)/);
+    assert.match(trailingSingle.stdout, /Query 2 \[text\] greet \(in src\)/);
+
+    // 4. Combining shorthand type+pattern flags with --pattern/--query/-q fails fast
+    const mixups: string[][] = [
+      ["search", "--regex", "--pattern", "add|multiply", "--path", "src"],
+      ["search", "--regex", "--pattern=add|multiply", "--path", "src"],
+      ["search", "--text", "--query", "add", "--path", "src"],
+      ["search", "-r", "-q", "add|multiply", "--path", "src"],
+    ];
+    for (const args of mixups) {
+      const res = await runCliSubprocess(args, { cwd: tmpDir });
+      assert.equal(res.code, 1, `expected exit 1 for ${args.join(" ")}`);
+      assert.match(res.stderr, /already takes the pattern directly/);
+    }
+
+    // 5. Literal searches for '--pattern' remain valid
+    const litBare = await runCliSubprocess(["search", "--text", "--pattern"], { cwd: tmpDir });
+    assert.equal(litBare.code, 0, litBare.stderr);
+    assert.match(litBare.stdout, /Query 1 \[text\] --pattern/);
+    assert.match(litBare.stdout, /guard-a\/file\.ts/);
+
+    const litThenPath = await runCliSubprocess(
+      ["search", "--text", "--pattern", "--path", "guard-a"],
+      { cwd: tmpDir },
+    );
+    assert.equal(litThenPath.code, 0, litThenPath.stderr);
+    assert.match(litThenPath.stdout, /Query 1 \[text\] --pattern \(in guard-a\)/);
+    assert.match(litThenPath.stdout, /patFlag = '--pattern'/);
+
+    const litInline = await runCliSubprocess(
+      ["search", "--text=--pattern", "--path", "guard-a"],
+      { cwd: tmpDir },
+    );
+    assert.equal(litInline.code, 0, litInline.stderr);
+    assert.match(litInline.stdout, /patFlag = '--pattern'/);
+
+    // 6. Unknown command hints for grep/rg/find
+    for (const cmd of ["grep", "rg", "find"]) {
+      const res = await runCliSubprocess([cmd, "add"], { cwd: tmpDir });
+      assert.equal(res.code, 1);
+      assert.match(res.stderr, /unknown --cli command/);
+      assert.match(res.stderr, /Use 'search' instead/);
+    }
+
+    // 7. Actionable misuse flag hints for grep/rg habits on batch_search
+    const searchFlagHints: Array<[string[], RegExp]> = [
+      [["search", "--rg", "add"], /Use --regex <pattern>/],
+      [["search", "-n", "--text", "add"], /Line numbers are always included/],
+      [["search", "-l", "--text", "add"], /Use --output-mode files_with_matches instead/],
+      [["search", "-c", "--text", "add"], /Use --output-mode count instead/],
+      [["search", "-e", "add"], /Use --regex <pattern>/],
+      [["search", "--files-with-matches=1", "--text", "add"], /Use --output-mode files_with_matches instead/],
+    ];
+    for (const [args, pattern] of searchFlagHints) {
+      const res = await runCliSubprocess(args, { cwd: tmpDir });
+      assert.equal(res.code, 1, `expected exit 1 for ${args.join(" ")}`);
+      assert.match(res.stderr, pattern);
+    }
+
+    const unknownSearchOpt = await runCliSubprocess(["search", "--definitely-unknown"], { cwd: tmpDir });
+    assert.equal(unknownSearchOpt.code, 1);
+    assert.match(unknownSearchOpt.stderr, /Unknown option '--definitely-unknown' for 'batch_search'\. Valid flags:/);
+    assert.doesNotMatch(unknownSearchOpt.stderr, /Use --/);
+  });
 });

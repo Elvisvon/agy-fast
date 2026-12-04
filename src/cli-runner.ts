@@ -46,6 +46,13 @@ const TOOL_ALIASES: Record<string, CliCanonicalTool> = {
   run_checks: "run_checks",
 };
 
+const UNKNOWN_COMMAND_HINTS: Record<string, string> = {
+  grep: "Use 'search' instead (e.g. --cli search --regex \"<pattern>\" --path <dir>).",
+  rg: "Use 'search' instead (e.g. --cli search --regex \"<pattern>\" --path <dir>).",
+  ripgrep: "Use 'search' instead (e.g. --cli search --regex \"<pattern>\" --path <dir>).",
+  find: "Use 'search' instead (e.g. --cli search --glob \"*.ts\" --path <dir>).",
+};
+
 export function resolveCliToolAlias(name: string | undefined): CliCanonicalTool | null {
   if (!name) return null;
   return TOOL_ALIASES[name.trim().toLowerCase()] ?? null;
@@ -66,7 +73,7 @@ export function formatCliUsage(): string {
     "                          [--path <dir>] [--file-type <t>] [--glob-filter <g>]",
     "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
     "                          [--context <0..10>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
-    "                          (modifiers before a query scope only to that query; trailing modifiers apply to all)",
+    "                          (modifiers before a query scope only to that query; trailing modifiers apply to all; one --path per query scope)",
     "  check   | run_checks    <cmd...> [--compact|--full] [--concurrency <N>] [--timeout <sec>] (defaults to --compact)",
     "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>] --from-file <edits.json> | --json '<json>' | --stdin",
     "",
@@ -292,10 +299,42 @@ const VALUE_LONG_FLAGS = new Set([
   "--max-verify-chars",
 ]);
 
+const BATCH_SEARCH_SHORT_FLAGS = new Set(["-h", "-t", "-r", "-g", "-f", "-q", "-p", "-C", "-i"]);
+const BATCH_SEARCH_BOOL_LONG_FLAGS = new Set([
+  "--help",
+  "--ignore-case",
+  "--multiline",
+  "--stdin",
+]);
+
+function isKnownBatchSearchFlagToken(token: string): boolean {
+  if (token === "--") return true;
+  if (BATCH_SEARCH_SHORT_FLAGS.has(token) || BATCH_SEARCH_BOOL_LONG_FLAGS.has(token)) {
+    return true;
+  }
+  if (VALUE_LONG_FLAGS.has(token)) return true;
+  if (token.startsWith("--")) {
+    const eqIdx = token.indexOf("=");
+    if (eqIdx > 2 && VALUE_LONG_FLAGS.has(token.slice(0, eqIdx))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const MISUSED_FLAG_HINTS: Partial<Record<CliCanonicalTool, Record<string, string>>> = {
   batch_search: {
     "--queries":
       "Pass queries via --text/--regex/--glob/--fuzzy/--git flags or UTF-8 JSON (--from-file / --json / --stdin).",
+    "--rg": "Use --regex <pattern> (or -r) for regex search, or --text <pattern> for literal search.",
+    "-e": "Use --regex <pattern> (or -r) instead.",
+    "--regexp": "Use --regex <pattern> (or -r) instead.",
+    "-n": "Line numbers are always included in search output; omit -n/--line-number.",
+    "--line-number": "Line numbers are always included in search output; omit -n/--line-number.",
+    "-l": "Use --output-mode files_with_matches instead.",
+    "--files-with-matches": "Use --output-mode files_with_matches instead.",
+    "-c": "Use --output-mode count instead.",
+    "--count": "Use --output-mode count instead.",
   },
   read_slices: {
     "--lineranges": "Pass ranges as positional args instead (e.g. --cli slice src/a.ts:1-60,90-120).",
@@ -469,25 +508,48 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
       continue;
     }
 
+    const consumeSearchPattern = (queryType: SearchQuery["type"]): string => {
+      if (inlineValue === undefined) {
+        const next = rawArgs[i + 1];
+        const afterNext = rawArgs[i + 2];
+        const isExplicitPatternFlag =
+          next === "--pattern" || next === "--query" || next === "-q";
+        const isInlinePatternFlag =
+          next !== undefined &&
+          (next.startsWith("--pattern=") || next.startsWith("--query="));
+        if (
+          isInlinePatternFlag ||
+          (isExplicitPatternFlag &&
+            afterNext !== undefined &&
+            !isKnownBatchSearchFlagToken(afterNext))
+        ) {
+          throw new Error(
+            `'${arg}' already takes the pattern directly (e.g. ${arg} "<pattern>"); do not combine it with '${next}'. Use '${arg} "<pattern>"' or '--type ${queryType} --pattern "<pattern>"'. (To search literally for '${next}', pass '${arg}=${next}' or '-- ${next}'.)`,
+          );
+        }
+      }
+      return consumeValue();
+    };
+
     if (tool === "batch_search") {
       if (arg === "--text" || arg === "-t") {
-        pushScopedQuery({ type: "text", pattern: consumeValue() }, true);
+        pushScopedQuery({ type: "text", pattern: consumeSearchPattern("text") }, true);
         continue;
       }
       if (arg === "--regex" || arg === "-r") {
-        pushScopedQuery({ type: "regex", pattern: consumeValue() }, true);
+        pushScopedQuery({ type: "regex", pattern: consumeSearchPattern("regex") }, true);
         continue;
       }
       if (arg === "--glob" || arg === "-g") {
-        pushScopedQuery({ type: "glob", pattern: consumeValue() }, true);
+        pushScopedQuery({ type: "glob", pattern: consumeSearchPattern("glob") }, true);
         continue;
       }
       if (arg === "--fuzzy" || arg === "-f") {
-        pushScopedQuery({ type: "fuzzy", pattern: consumeValue() }, true);
+        pushScopedQuery({ type: "fuzzy", pattern: consumeSearchPattern("fuzzy") }, true);
         continue;
       }
       if (arg === "--git") {
-        pushScopedQuery({ type: "git", pattern: consumeValue() }, true);
+        pushScopedQuery({ type: "git", pattern: consumeSearchPattern("git") }, true);
         continue;
       }
       if (arg === "--type") {
@@ -506,7 +568,13 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
         continue;
       }
       if (arg === "--path" || arg === "--paths" || arg === "-p") {
-        pendingMods.path = consumeValue();
+        const val = consumeValue();
+        if (pendingMods.path !== undefined) {
+          throw new Error(
+            `Cannot pass '${arg}' more than once in the same query scope (already set to '${pendingMods.path}', got '${val}'). Each query accepts a single path — either repeat the query with its own --path (e.g. --path src --text foo --path data --text foo) or omit --path to search the whole --cwd.`,
+          );
+        }
+        pendingMods.path = val;
         continue;
       }
       if (arg === "--file-type") {
@@ -642,8 +710,9 @@ export async function runAgyFastCli(
   const rest = argv.slice(1);
   const tool = resolveCliToolAlias(cmdArg);
   if (!tool) {
+    const cmdHint = UNKNOWN_COMMAND_HINTS[cmdArg.trim().toLowerCase()];
     stderr.write(
-      `Error: unknown --cli command '${cmdArg}'. Expected one of: search, outline, slice, edit, check (or --help).\n`,
+      `Error: unknown --cli command '${cmdArg}'.${cmdHint ? ` ${cmdHint}` : ""} Expected one of: search, outline, slice, edit, check (or --help).\n`,
     );
     return 1;
   }
